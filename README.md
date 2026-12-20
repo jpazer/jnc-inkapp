@@ -1,6 +1,6 @@
 # J-Novel Club Prepub Reader — Xteink InkApp
 
-Unofficial J-Novel Club prepub client for the Xteink X4 Pro / X4 Classic running Licorice firmware.
+Unofficial J-Novel Club prepub client for the Xteink X4 Pro running Licorice firmware (developed and tested on the X4 Pro; other Licorice devices untested).
 
 ## Features
 
@@ -9,7 +9,7 @@ Unofficial J-Novel Club prepub client for the Xteink X4 Pro / X4 Classic running
 - **Browse** — full novel catalog, A–Z letter rail or Newest sort
 - **Search** — find series by title
 - Follow/unfollow series (star flips instantly)
-- Series → volumes (arc titles, part + availability counts) → parts
+- Series → volumes → parts, with availability at a glance ("7 of 10 available · ongoing")
 - Preview a part's first 5 pages in-app
 - Download a volume as an EPUB (cover + illustrations included when available)
 - Save to Downloads, Documents, or Public (your choice in Settings)
@@ -25,7 +25,7 @@ Unofficial J-Novel Club prepub client for the Xteink X4 Pro / X4 Classic running
 
 ## Install
 
-- Copy the `.xtapp` file to the SD card
+- Download the `.xtapp` from [Releases](https://github.com/jpazer/jnc-inkapp/releases) and copy it to the SD card
 - On the reader: All Files → All filter → tap the `.xtapp` → Install
 - Open **J-Novel Club** from the Ink App drawer and log in
 
@@ -46,10 +46,16 @@ Unofficial J-Novel Club prepub client for the Xteink X4 Pro / X4 Classic running
 ![Volume](screenshots/04-volume.png)
 ![Preview](screenshots/05-preview.png)
 ![Settings](screenshots/06-settings.png)
+![EPUB saved](screenshots/07-completion.png)
+![Recent releases](screenshots/08-recent.png)
 
 ## Changelog
 
 See [CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+MIT — see [LICENSE](LICENSE).
 
 ## About
 

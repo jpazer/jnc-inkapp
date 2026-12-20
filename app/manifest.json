@@ -2,7 +2,7 @@
   "app_id": "jnovel",
   "display_name": "J-Novel Club",
   "version": "0.5.0",
-  "author": "Jasmine (via Muse)",
+  "author": "jpazer",
   "description": "Download J-Novel Club light-novel prepub volumes as EPUBs to a folder you choose (Downloads/Documents/Public) with your own subscription, to read in the regular reader; preview a part's first pages in the app. Followed series, recent releases, browse, search, follow/unfollow. Unofficial.",
   "entry": "index.lua",
   "api": "2.33",

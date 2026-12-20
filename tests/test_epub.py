@@ -1391,11 +1391,11 @@ assert list(G.FOLDERS['Documents'].keys()) == \
 print("download to chosen folder OK")
 # stale config folder=Books is ignored (unwritable, never offered)
 T.set_state(lua.table(folder='Downloads'))
-lua.execute("STORAGE['config.txt'] = 'token=tok\\nusername=Kinri\\nfolder=Books\\n'")
+lua.execute("STORAGE['config.txt'] = 'token=tok\\nusername=reader\\nfolder=Books\\n'")
 T.load_config()
 assert T.get_folder() == 'Downloads', T.get_folder()
 # persisted folder survives a config reload
-lua.execute("STORAGE['config.txt'] = 'token=tok\\nusername=Kinri\\nfolder=Public\\n'")
+lua.execute("STORAGE['config.txt'] = 'token=tok\\nusername=reader\\nfolder=Public\\n'")
 T.load_config()
 assert T.get_folder() == 'Public', T.get_folder()
 T.set_state(lua.table(folder='Downloads'))
@@ -1711,10 +1711,10 @@ T.set_state(lua.table(screen='home', status='', home_mode='follows',
                           lua.table(id='A', title='Alpha', sub=''),
                           lua.table(id='B', title='Beta', sub='')]),
                       home_page=1))
-lua.execute("STORAGE['config.txt'] = 'token=tok\\nusername=Kinri\\n'")
+lua.execute("STORAGE['config.txt'] = 'token=tok\\nusername=reader\\n'")
 T.load_config()
 htitle, hsub = T.current_header()
-assert hsub == 'Kinri · 2 series', hsub
+assert hsub == 'reader · 2 series', hsub
 print("followed header count OK:", hsub)
 
 # followed matching: events serie uses legacyId/slug/title variants
@@ -4110,7 +4110,7 @@ assert cached48[0].update_sub == 'Volume 3 Part 5 \u00b7 yesterday'
 assert cached48[0].update_part_id == 'PRT-HEIR'
 # pre-v0.4.8 8-field cache lines still read with sub-lines
 G.STORAGE['follows-cache.txt'] = (
-    'owner\tKinri\t1766188800\n'
+    'owner\treader\t1766188800\n'
     'SER-OLD\told\t\tOld Series\tVolume 1 Part 2 \u00b7 yesterday'
     '\t\tVolume 1 Part 2 \u00b7 yesterday\t0\n')
 old48 = list(T.follows_cache_read()[0].values())
