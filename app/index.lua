@@ -84,11 +84,16 @@
 -- Error/status text stays ~15s. Completion text is spaced lines
 -- with a padded Go to series button; Settings facts wrap within
 -- the margins with more spacing and a maker blurb.
--- v0.4.9: availability line counts parts that EXIST, not the
--- planned totalParts (a still-releasing volume showed "10 parts
--- · 7 available" when only 7 parts existed): "7 available ·
--- ongoing", "1 of 10 available · completed", same wording on
--- the series row and the volume header.
+-- v0.5.0: availability line is "7 of 10 available · ongoing"
+-- (denominator = planned totalParts), identical on the series
+-- row and the volume header. Ongoing while any part is still
+-- unreleased -- the API lists future parts, so counted ==
+-- planned does NOT mean completed -- or fewer parts exist than
+-- planned; completed only once every part has released.
+-- Swipe up from the bottom strip (pagination/nav zone) returns
+-- to the tab you came from; swipe up inside the rows pages.
+-- v0.4.9: availability line counts existing parts (superseded
+-- wording, see v0.5.0).
 -- v0.4.8: Newest rail has as many spots as the A-Z rail (26:
 -- + / 24 dots / -); Browse pagination is current/total-known
 -- with a + while more may exist, the total growing as windows
@@ -186,7 +191,7 @@ local BTN_Y = H - BTN_H - 8   -- nav bar is the bottom-most element
 -- C/UI/F group constants, v0.3.7 state and helpers: the main chunk is
 -- near Lua's 200-local limit, so new names live in these tables.
 local C = {
-  VERSION = '0.4.9',  -- single source; manifest.json must match
+  VERSION = '0.5.0',  -- single source; manifest.json must match
   AVAIL_TTL = 4 * 3600,  -- availability count cache lifetime (sec)
   POPUP_PAD = 24,     -- roomier popup padding (was 16)
   DESC_LINES = 5,     -- fixed description reserve, in small lines
@@ -2593,19 +2598,35 @@ end
 -- "1 of 10 available · completed". All released = completed;
 -- counted below the planned total = ongoing. No planned total
 -- known: no state word (never guess completed).
-F.avail_line = function(avail, counted, planned, expired)
+F.avail_line = function(avail, counted, planned, expired, unreleased)
   if not counted or counted == 0 then return '' end
+  local denom = math.max(planned or 0, counted)
   local state = ''
-  if planned and planned > 0 then
-    state = counted < planned and ' · ongoing' or ' · completed'
+  if (unreleased and unreleased > 0)
+      or (planned and counted < planned) then
+    state = ' · ongoing'
+  elseif planned and planned > 0 and unreleased == 0 then
+    state = ' · completed'
   end
-  if avail >= counted then
-    return avail .. ' available' .. state
+  if avail == 0 and expired and expired >= counted
+      and (not unreleased or unreleased == 0) then
+    return '0 of ' .. denom .. ' available · all expired'
   end
-  if avail == 0 and expired and expired >= counted then
-    return '0 of ' .. counted .. ' available · all expired'
+  return avail .. ' of ' .. denom .. ' available' .. state
+end
+
+-- avail / expired / unreleased counts over built part rows
+F.count_rows = function(parts)
+  local avail, expired, unreleased = 0, 0, 0
+  for _, r in ipairs(parts or {}) do
+    if not r.locked then avail = avail + 1
+    elseif tostring(r.note or ''):match('^expired') then
+      expired = expired + 1
+    elseif tostring(r.note or ''):match('^releases') then
+      unreleased = unreleased + 1
+    end
   end
-  return avail .. ' of ' .. counted .. ' available' .. state
+  return avail, expired, unreleased
 end
 
 local function volume_sub(vrow)
@@ -2615,39 +2636,33 @@ local function volume_sub(vrow)
   if not planned or planned == 0 then return '' end
   local avail, expired, counted = vrow.avail_count,
     vrow.expired_count, vrow.counted_parts
+  local unreleased = vrow.unreleased_count
   if avail == nil and #parts > 0 then
-    avail, expired, counted = 0, 0, #parts
-    for _, r in ipairs(parts) do
-      if not r.locked then avail = avail + 1
-      elseif tostring(r.note or ''):match('^expired') then
-        expired = expired + 1
-      end
-    end
+    avail, expired, unreleased = F.count_rows(parts)
+    counted = #parts
   end
   if avail == nil then
     -- counts not fetched yet: planned total is all we know
     return planned .. (planned == 1 and ' part' or ' parts')
   end
-  return F.avail_line(avail, counted or planned, planned, expired)
+  return F.avail_line(avail, counted or planned, planned,
+    expired, unreleased)
 end
 
 -- Count readable/expired parts in a raw parts list WITHOUT
 -- retaining any part row: transient rows are built, counted and
 -- dropped (stripped-field discipline; only numbers survive).
 F.count_parts = function(list, series_id, vrow)
-  local avail, expired, counted, seen = 0, 0, 0, {}
+  local rows, seen = {}, {}
   for _, p in ipairs(list or {}) do
     local r = part_row(p, series_id, vrow)
     if r and not seen[r.part_id] then
       seen[r.part_id] = true
-      counted = counted + 1
-      if not r.locked then avail = avail + 1
-      elseif tostring(r.note or ''):match('^expired') then
-        expired = expired + 1
-      end
+      rows[#rows + 1] = r
     end
   end
-  return avail, expired, counted
+  local avail, expired, unreleased = F.count_rows(rows)
+  return avail, expired, #rows, unreleased
 end
 
 -- Distinguishing volume label: full title minus the repeated
@@ -2789,15 +2804,11 @@ local function build_series_rows(data, series_id)
       if #vrow.parts_rows > 0 then
         -- availability counts survive even if the part rows are
         -- later stripped; numbers only, no retained rows
-        local avail, expired, counted = 0, 0, #vrow.parts_rows
-        for _, r in ipairs(vrow.parts_rows) do
-          if not r.locked then avail = avail + 1
-          elseif tostring(r.note or ''):match('^expired') then
-            expired = expired + 1
-          end
-        end
+        local avail, expired, unreleased =
+          F.count_rows(vrow.parts_rows)
         vrow.avail_count, vrow.expired_count = avail, expired
-        vrow.counted_parts = counted
+        vrow.unreleased_count = unreleased
+        vrow.counted_parts = #vrow.parts_rows
       else
         -- a count carried on the volume object itself, if any
         local ac = tonumber(field(vol, { 'availableParts',
@@ -2872,12 +2883,14 @@ F.avail_cache_read = function()
   local raw = store_read('avail-cache.txt')
   if not raw then return map end
   for line in raw:gmatch('[^\n]+') do
-    local vid, avail, expired, counted, total, epoch = line:match(
-      '^([^\t]+)\t(%d+)\t(%d+)\t(%d+)\t(%d+)\t(%d+)$')
+    local vid, avail, expired, counted, total, epoch, unrel =
+      line:match(
+      '^([^\t]+)\t(%d+)\t(%d+)\t(%d+)\t(%d+)\t(%d+)\t(%d+)$')
     if vid and now - tonumber(epoch) <= C.AVAIL_TTL then
       map[vid] = { avail = tonumber(avail),
         expired = tonumber(expired), counted = tonumber(counted),
-        total = tonumber(total), epoch = tonumber(epoch) }
+        total = tonumber(total), epoch = tonumber(epoch),
+        unreleased = tonumber(unrel) }
     end
   end
   return map
@@ -2897,7 +2910,7 @@ F.avail_cache_flush = function()
     local e = entries[i].e
     lines[#lines + 1] = entries[i].vid .. '\t' .. e.avail .. '\t'
       .. e.expired .. '\t' .. e.counted .. '\t' .. e.total
-      .. '\t' .. e.epoch
+      .. '\t' .. e.epoch .. '\t' .. (e.unreleased or 0)
   end
   store_write('avail-cache.txt', table.concat(lines, '\n') .. '\n')
 end
@@ -2914,6 +2927,7 @@ F.avail_cache_store = function(row, flush)
     avail = row.avail_count, expired = row.expired_count or 0,
     counted = row.counted_parts,
     total = row.total_parts or row.counted_parts,
+    unreleased = row.unreleased_count or 0,
     epoch = now_sec() }
   if flush ~= false then F.avail_cache_flush() end
 end
@@ -2935,6 +2949,7 @@ F.avail_cache_apply = function(rows)
         local e = map[vid]
         UI.avail_cache[vid] = e
         r.avail_count, r.expired_count = e.avail, e.expired
+        r.unreleased_count = e.unreleased
         r.counted_parts = e.counted
         r.total_parts = math.max(r.total_parts or 0, e.total)
         r.sub = volume_sub(r)
@@ -2999,10 +3014,11 @@ F.count_availability = function(gen, sid, on_done)
       if on_done then on_done() end
       return  -- endpoint failed: leave bare counts, stop the chain
     end
-    local avail, expired, counted = F.count_parts(
+    local avail, expired, counted, unreleased = F.count_parts(
       as_list(data, { 'parts', 'items', 'data' }), sid, target)
     if counted > 0 then
       target.avail_count, target.expired_count = avail, expired
+      target.unreleased_count = unreleased
       target.counted_parts = counted
       target.total_parts = math.max(target.total_parts or 0, counted)
       target.sub = volume_sub(target)
@@ -3257,14 +3273,9 @@ local function load_volume_parts(row, on_done)
       row.parts_rows = fresh
       row.loaded = true
       if #fresh > 0 then
-        local avail, expired = 0, 0
-        for _, r in ipairs(fresh) do
-          if not r.locked then avail = avail + 1
-          elseif tostring(r.note or ''):match('^expired') then
-            expired = expired + 1
-          end
-        end
+        local avail, expired, unreleased = F.count_rows(fresh)
         row.avail_count, row.expired_count = avail, expired
+        row.unreleased_count = unreleased
         row.counted_parts = #fresh
         row.total_parts = math.max(row.total_parts or 0, #fresh)
         F.avail_cache_store(row)  -- fresh counts refresh the cache
@@ -4441,16 +4452,12 @@ local function current_header()
   elseif screen == 'series' then
     return series_title, ''  -- follow state is the star button, not a subtitle
   elseif screen == 'volume' and current_vol then
-    local avail, expired = 0, 0
     local counted = #(current_vol.parts_rows or {})
-    for _, r in ipairs(current_vol.parts_rows or {}) do
-      if not r.locked then avail = avail + 1
-      elseif tostring(r.note or ''):match('^expired') then
-        expired = expired + 1
-      end
-    end
+    local avail, expired, unreleased =
+      F.count_rows(current_vol.parts_rows)
     return current_vol.title,
-      F.avail_line(avail, counted, current_vol.total_parts, expired)
+      F.avail_line(avail, counted, current_vol.total_parts,
+        expired, unreleased)
   elseif screen == 'preview' and menu_part then
     -- series on line 1, volume on line 2 under "Part N preview"
     -- (each truncated to fit; page count is in the pagination)
@@ -6375,6 +6382,22 @@ end
 -- at all -- a tap on the rail jumps (see tap), and paging
 -- swipes work exactly as elsewhere.
 
+-- Swipe up from the bottom strip returns to the tab the
+-- sub-screen was opened from, however deep (preview -> volume
+-- -> series -> tab), reusing the back-arrow path each step.
+F.swipe_to_tab = function()
+  if epub_job or UI.dl_pending then
+    status = 'EPUB download in progress - wait for it to finish.'
+    return
+  end
+  if screen == 'done' then screen = UI.done_back or 'volume' end
+  local guard = 0
+  while F.is_sub() and guard < 6 do
+    if not F.sub_back() then break end
+    guard = guard + 1
+  end
+end
+
 function on_input(c, ev)
   UI.flash = nil  -- pressed feedback ends at the next input
   local handled = true
@@ -6382,16 +6405,30 @@ function on_input(c, ev)
     if type(ev) ~= 'table' then return end
     if ev.type == 'pointer' then
       local g = ev.gesture
+      if ev.phase == 'down' then
+        UI.touch_down_y = ev.y
+      end
       -- e-reader paging: swipe left = next page, right =
-      -- previous; swipe up/down are the same (up = next, like
-      -- scrolling the content up; down = previous).
-      if g == 'swipe_left' or g == 'swipe_up' then
+      -- previous; swipe down = previous. Swipe up pages too,
+      -- UNLESS it starts in the bottom strip (pagination/nav
+      -- zone): that returns to the tab you came from.
+      if g == 'swipe_left' then
         if ev.phase == 'up' then page_step(1) end
+      elseif g == 'swipe_up' then
+        if ev.phase == 'up' then
+          if UI.touch_down_y and UI.touch_down_y >= PAGE_Y
+              and F.is_sub() then
+            F.swipe_to_tab()
+          else
+            page_step(1)
+          end
+        end
       elseif g == 'swipe_right' or g == 'swipe_down' then
         if ev.phase == 'up' then page_step(-1) end
       elseif ev.phase == 'up' then
         tap(ev.x or 0, ev.y or 0)
       end
+      if ev.phase == 'up' then UI.touch_down_y = nil end
     elseif ev.type == 'key' then
       if ev.phase ~= 'up' and ev.phase ~= nil then return end
       local k = ev.key

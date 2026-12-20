@@ -1,7 +1,11 @@
 # Changelog
 
+## v0.5.0
+- Availability line: "7 of 10 available · ongoing" / "1 of 10 available · completed", identical on series row + volume header; ongoing while any part is unreleased
+- Swipe up from the bottom strip returns to the tab you came from; swipe up in the rows pages
+
 ## v0.4.9
-- Availability line counts parts that exist, not the planned total: "7 available · ongoing", "1 of 10 available · completed" (series row + volume header)
+- Availability line rework (wording superseded by v0.5.0)
 
 ## v0.4.8
 - Newest rail: 26 spots like A-Z (+ / 24 dots / -)
