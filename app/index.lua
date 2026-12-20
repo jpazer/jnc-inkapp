@@ -84,6 +84,15 @@
 -- Error/status text stays ~15s. Completion text is spaced lines
 -- with a padded Go to series button; Settings facts wrap within
 -- the margins with more spacing and a maker blurb.
+-- v0.4.6: popup padding roomier; series/volume description
+-- space is reserved at a fixed height with skeleton lines while
+-- it loads, so rows never shift under a tap when the text
+-- arrives (short descriptions keep the same reserve); volume
+-- descriptions prefetch in the background for the visible and
+-- next pages when a series opens (bounded, stripped on leaving
+-- the series); Followed titles and Recent today/yesterday are
+-- cached in files on the card, render instantly, and refresh
+-- silently in place. Logout clears those caches.
 -- v0.4.5: notification/error popup centered on screen; preview
 -- sub-header is series line 1 / volume line 2, each truncated to
 -- one line; Browse loading popup hides once the first pages are
@@ -153,8 +162,13 @@ local BTN_Y = H - BTN_H - 8   -- nav bar is the bottom-most element
 -- C/UI/F group constants, v0.3.7 state and helpers: the main chunk is
 -- near Lua's 200-local limit, so new names live in these tables.
 local C = {
-  VERSION = '0.4.5',  -- single source; manifest.json must match
+  VERSION = '0.4.6',  -- single source; manifest.json must match
   AVAIL_TTL = 4 * 3600,  -- availability count cache lifetime (sec)
+  POPUP_PAD = 24,     -- roomier popup padding (was 16)
+  DESC_LINES = 5,     -- fixed description reserve, in small lines
+  DESC_PREFETCH_MAX = 12,  -- volume descriptions held at once
+  HOME_CACHE_MAX = 100,    -- cached Followed / Recent rows per list
+  FOLLOWS_CACHE_STALE = 3600,  -- background-refresh stars after this
   BUSY_RETRIES = 24,  -- foreground request refused as busy: retry
   BUSY_RETRY_MS = 250,
   FOLDERS = { 'Downloads', 'Documents', 'Public' },  -- Books: unwritable
@@ -1080,7 +1094,15 @@ local function log_out()
   followed_keys, followed_state = {}, 'unknown'
   UI.loading, UI.search_term, UI.recent_offset = nil, nil, nil
   UI.show_password = nil
-  -- download history stays: it is device history, kept across logout
+  UI.series_desc_tried, UI.series_desc_loading = nil, nil
+  UI.avail_cache, UI.avail_counting, UI.desc_prefetching = {}, nil, nil
+  UI.follows_cache_epoch = nil
+  -- account caches go with the account (titles, stars, counts
+  -- can all differ per user); download history stays: it is
+  -- device history, kept across logout
+  store_remove('follows-cache.txt')
+  store_remove('recent-cache.txt')
+  store_remove('avail-cache.txt')
   screen = 'login'
   status = 'Logged out.'
 end
@@ -1210,10 +1232,183 @@ local function sync_follow_state(series_id, slug, value)
   if changed and F.invalidate_layout then F.invalidate_layout() end
 end
 
+------------------------------------------------------------------ home caches
+-- Followed titles and Recent (today + yesterday, UTC) cached in
+-- app storage on the card, NOT memory: both tabs render instantly
+-- from the file, then refresh silently and update in place.
+-- Only bare row fields are stored (id/slug/title/sub/star/read),
+-- capped per list; the file is read only for the list being
+-- shown. Logout removes both files (see log_out), and the
+-- Followed file carries its owner's name so a different account
+-- never sees the previous one's list.
+F.cache_field = function(v, max)
+  local s = tostring(v or ''):gsub('[\t\r\n]+', ' ')
+  if #s > (max or 300) then s = s:sub(1, max or 300) end
+  return s
+end
+
+F.follows_cache_write = function(rows)
+  local lines = { 'owner\t' .. F.cache_field(username, 128)
+    .. '\t' .. now_sec() }
+  for i, r in ipairs(rows or {}) do
+    if i > C.HOME_CACHE_MAX then break end
+    lines[#lines + 1] = table.concat({
+      F.cache_field(r.id, 128), F.cache_field(r.slug, 128),
+      F.cache_field(r.legacy_id, 128), F.cache_field(r.title),
+      F.cache_field(r.sub, 200), F.cache_field(r.author_sub, 200),
+      F.cache_field(r.update_sub, 200), r.read and '1' or '0',
+    }, '\t')
+  end
+  UI.follows_cache_epoch = now_sec()
+  store_write('follows-cache.txt', table.concat(lines, '\n') .. '\n')
+end
+
+-- Returns rows (possibly empty), epoch; nil when no usable cache.
+F.follows_cache_read = function()
+  local raw = store_read('follows-cache.txt')
+  if not raw then return nil end
+  local rows, epoch, first = {}, nil, true
+  for line in raw:gmatch('[^\n]+') do
+    if first then
+      first = false
+      local owner, ep = line:match('^owner\t([^\t]*)\t(%d+)$')
+      if not owner then return nil end
+      if owner ~= '' and username and owner ~= username then
+        return nil  -- another account's cache
+      end
+      epoch = tonumber(ep)
+    elseif #rows < C.HOME_CACHE_MAX then
+      local id, slug, legacy, title, sub, author, upd, read =
+        line:match('^([^\t]+)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t'
+          .. '([^\t]*)\t([^\t]*)\t([^\t]*)\t([01])$')
+      if id then
+        rows[#rows + 1] = {
+          id = id, slug = slug ~= '' and slug or nil,
+          legacy_id = legacy ~= '' and legacy or nil,
+          title = title, sub = sub,
+          author_sub = author ~= '' and author or nil,
+          update_sub = upd ~= '' and upd or nil,
+          following = true, read = read == '1' or nil }
+      end
+    end
+  end
+  if first then return nil end  -- empty file
+  return rows, epoch
+end
+
+-- Populate followed keys/state from the cache (star markers
+-- without waiting for the network). Returns the cached rows.
+F.follows_cache_apply = function()
+  local rows, epoch = F.follows_cache_read()
+  if not rows then return nil end
+  followed_keys = {}
+  for _, r in ipairs(rows) do
+    followed_keys[r.id] = true
+    if r.slug then followed_keys[r.slug] = true end
+  end
+  followed_state = 'known'
+  UI.follows_cache_epoch = epoch
+  return rows
+end
+
+-- Drop one series from the cached Followed list (unfollow), so
+-- the instant render never resurrects it before the refresh.
+F.follows_cache_remove = function(series_id, slug)
+  local rows = F.follows_cache_read()
+  if not rows then return end
+  local kept = {}
+  for _, r in ipairs(rows) do
+    if tostring(r.id) ~= tostring(series_id)
+        and not (slug and r.slug
+          and tostring(r.slug) == tostring(slug)) then
+      kept[#kept + 1] = r
+    end
+  end
+  if #kept ~= #rows then F.follows_cache_write(kept) end
+end
+
+-- Recent cache: one line per row, date first; only UTC today
+-- and yesterday are ever kept, so the stale day rolls off by
+-- itself at midnight. An empty day is a marker line (date +
+-- epoch, no row) so an explicit step to it renders instantly.
+F.recent_cache_dates = function()
+  local today = math.floor(now_sec() / 86400) * 86400
+  return iso_date(today), iso_date(today - 86400)
+end
+
+F.recent_cache_write = function(date, rows)
+  local today, yesterday = F.recent_cache_dates()
+  if date ~= today and date ~= yesterday then return end
+  local kept = {}
+  local raw = store_read('recent-cache.txt')
+  if raw then
+    for line in raw:gmatch('[^\n]+') do
+      local d = line:match('^([^\t]+)\t')
+      if d and d ~= date and (d == today or d == yesterday) then
+        kept[#kept + 1] = line
+      end
+    end
+  end
+  local lines = { date .. '\t' .. now_sec() .. '\t'
+    .. F.cache_field(username, 128) }
+  for i, r in ipairs(rows or {}) do
+    if i > C.HOME_CACHE_MAX then break end
+    lines[#lines + 1] = table.concat({
+      date, F.cache_field(r.id, 128), F.cache_field(r.slug, 128),
+      F.cache_field(r.title), F.cache_field(r.sub, 200),
+      row_followed(r) and '1' or '0', r.read and '1' or '0',
+    }, '\t')
+  end
+  for _, l in ipairs(kept) do lines[#lines + 1] = l end
+  store_write('recent-cache.txt', table.concat(lines, '\n') .. '\n')
+end
+
+-- Rows for one date (possibly empty), epoch; nil when uncached
+-- or the date is no longer today/yesterday.
+F.recent_cache_read = function(date)
+  local today, yesterday = F.recent_cache_dates()
+  if date ~= today and date ~= yesterday then return nil end
+  local raw = store_read('recent-cache.txt')
+  if not raw then return nil end
+  local rows, epoch = nil, nil
+  for line in raw:gmatch('[^\n]+') do
+    local d, ep, owner = line:match('^([^\t]+)\t(%d+)\t?([^\t]*)$')
+    if d == date then
+      if owner ~= '' and username and owner ~= username then
+        return nil  -- another account's cache
+      end
+      rows, epoch = {}, tonumber(ep)
+    elseif rows and #rows < C.HOME_CACHE_MAX then
+      local rd, id, slug, title, sub, following, read =
+        line:match('^([^\t]+)\t([^\t]+)\t([^\t]*)\t([^\t]*)\t'
+          .. '([^\t]*)\t([01])\t([01])$')
+      if rd == date and id then
+        local r = { id = id, slug = slug ~= '' and slug or nil,
+          title = title, sub = sub,
+          following = following == '1' or nil,
+          read = read == '1' or nil }
+        -- star state follows the (fresher) followed keys when
+        -- they are known, not the cached flag
+        if followed_state == 'known' then
+          r.following = (followed_keys[r.id]
+            or (r.slug and followed_keys[r.slug])) and true or nil
+        end
+        rows[#rows + 1] = r
+      end
+    end
+  end
+  return rows, epoch
+end
+
 -- Fetch the followed list once and cache its ids/slugs for star markers
 -- in Recent/Browse/Search. on_done(rows) on success, on_done(nil, err)
 -- on failure. force=true refetches even when already known.
-local function fetch_follows(force, on_done)
+-- opts.silent: no busy popup (cached rows are already on screen);
+-- opts.background: yields to navigation; opts.keep_known: a
+-- failed/superseded refresh keeps the cached keys/state instead
+-- of forgetting them.
+local function fetch_follows(force, on_done, opts)
+  opts = opts or {}
   if followed_state == 'known' and not force then
     if on_done then on_done(home_mode == 'follows' and home_items or {}) end
     return
@@ -1239,10 +1434,11 @@ local function fetch_follows(force, on_done)
     end
   end
   api_post('/series?limit=100&skip=0', { only_follows = true },
-    'Loading followed series...', function(data, err)
+    not opts.silent and 'Loading followed series...' or nil,
+    function(data, err)
       if UI.follow_fetch_id ~= fetch_id then return end  -- replaced
       if not data then
-        followed_state = 'failed'
+        followed_state = opts.keep_known and 'known' or 'failed'
         if on_done then on_done(nil, err) end
         run_waiters(nil, err)
         return
@@ -1261,10 +1457,17 @@ local function fetch_follows(force, on_done)
         if r.slug then followed_keys[r.slug] = true end
       end
       followed_state = 'known'
-      -- star anything already on screen / cached
+      UI.follows_cache_epoch = now_sec()
+      -- star/unstar anything already on screen (a background
+      -- refresh updates markers in place, both ways)
       for _, list in ipairs({ home_items, search_items, browse_items }) do
         for _, r in ipairs(list) do
-          if row_followed(r) then r.following = true end
+          local f = followed_keys[r.id]
+            or (r.slug and followed_keys[r.slug])
+          if (f and true or nil) ~= r.following then
+            r.following = f and true or nil
+            if F.invalidate_layout then F.invalidate_layout() end
+          end
         end
       end
       -- cache (keys/state/stars) updates even if the user switched
@@ -1272,12 +1475,14 @@ local function fetch_follows(force, on_done)
       -- by their callers and by run_waiters
       if on_done then on_done(rows) end
       run_waiters(rows)
-    end, { on_supersede = function()
+    end, { background = opts.background,
+      on_supersede = function()
       -- superseded by an unrelated navigation: forget the fetch so
-      -- the next ensure_follows retries instead of queueing forever.
-      -- (A force refetch bumps fetch_id first, so this no-ops then.)
+      -- the next ensure_follows retries instead of queueing forever
+      -- (unless cached keys are on screen: keep those). A force
+      -- refetch bumps fetch_id first, so this no-ops then.
       if UI.follow_fetch_id == fetch_id then
-        followed_state = 'unknown'
+        followed_state = opts.keep_known and 'known' or 'unknown'
         followed_waiters = {}
       end
     end })
@@ -1290,9 +1495,25 @@ end
 local function ensure_follows(on_done)
   if followed_state == 'known' or followed_state == 'failed' then
     on_done()
+  elseif F.follows_cache_apply() then
+    on_done()  -- cached stars now; refreshed in the background
   else
     fetch_follows(false, function() on_done() end)
   end
+end
+
+-- Refresh followed keys/stars silently when the cache is stale
+-- (e.g. after Recent renders from its cache). Background: any
+-- navigation supersedes it and the cached state is kept.
+F.refresh_follows_stale = function()
+  if followed_state ~= 'known' then return end
+  if UI.follows_cache_epoch
+      and now_sec() - UI.follows_cache_epoch
+        <= C.FOLLOWS_CACHE_STALE then
+    return
+  end
+  fetch_follows(true, function() refresh() end,
+    { silent = true, background = true, keep_known = true })
 end
 
 -- Immediately replace the current list with a skeleton loading screen:
@@ -1371,22 +1592,42 @@ local function load_follows()
   local gen = F.bump_gen()
   home_mode = 'follows'
   screen = 'home'
-  home_items, home_page = {}, 1
-  F.set_loading('home')
+  -- instant render from the card cache; the refresh below is
+  -- silent and updates the rows in place (page preserved, so
+  -- nothing shifts under a tap). No cache -> skeleton as before.
+  local cached = F.follows_cache_apply()
+  if cached then
+    home_items, home_page = cached, 1
+    UI.loading = nil
+    status = #cached == 0
+      and 'No followed novel series. Use Search, or Recent.'
+      or nil
+    refresh()
+  else
+    home_items, home_page = {}, 1
+    F.set_loading('home')
+  end
   fetch_follows(true, function(rows, err)
     if not F.gen_current(gen) then return end  -- switched away
     if not rows then
       F.clear_loading('home')
-      status = 'Follows failed: ' .. tostring(err)
+      if not cached then  -- cached rows stay up quietly
+        status = 'Follows failed: ' .. tostring(err)
+      end
       return
     end
     local function finish()
       if not F.gen_current(gen) or home_mode ~= 'follows' then return end
-      home_items, home_page = rows, 1
+      F.follows_cache_write(rows)
+      home_items = rows
+      home_page = math.max(1, math.min(
+        page_count_items(rows, 'series_list'), home_page))
       F.clear_loading('home')
       status = #rows == 0
         and 'No followed novel series. Use Search, or Recent.'
         or nil
+      if F.invalidate_layout then F.invalidate_layout() end
+      refresh()
       F.gc()
     end
     if #rows == 0 then finish(); return end
@@ -1430,7 +1671,8 @@ local function load_follows()
                      { now - 3 * 86400, now + 86400 } }
       if i > #wins then events_done(); return end
       api_get(F.events_path(wins[i][1], wins[i][2]),
-        'Loading latest updates...', function(data)
+        not cached and 'Loading latest updates...' or nil,
+        function(data)
           if not F.gen_current(gen) then return end
           if data then
             for _, ev in ipairs(F.parse_events(data, true)) do
@@ -1443,7 +1685,7 @@ local function load_follows()
         end, { salvage_events = true })
     end
     fetch_window(1)
-  end)
+  end, { silent = cached ~= nil, keep_known = cached ~= nil })
 end
 
 -- Recent loads ONE day at a time: the events window is that single day,
@@ -1491,21 +1733,45 @@ local function load_recent(offset, auto)
   elseif auto or UI.recent_offset == nil then
     UI.recent_offset = F.recent_default_offset()
   end
-  home_items, home_page = {}, 1
-  F.set_loading('home')
+  local day = F.recent_day_epoch(UI.recent_offset)
+  local label = F.recent_day_label(UI.recent_offset)
+  if followed_state ~= 'known' and followed_state ~= 'failed' then
+    F.follows_cache_apply()  -- instant stars, if cached
+  end
+  -- instant render from the card cache (today/yesterday only);
+  -- the refresh below is silent and updates in place. An empty
+  -- cached day does not satisfy a fresh open: auto still checks
+  -- for releases, then falls back to the previous day.
+  local cached = F.recent_cache_read(iso_date(day))
+  if auto and cached and #cached == 0 then cached = nil end
+  local land_last = UI.recent_land_last
+  if cached then
+    home_items = cached
+    home_page = land_last
+      and page_count_items(cached, 'series_list') or 1
+    UI.recent_land_last = nil
+    UI.loading = nil
+    status = #cached == 0
+      and ('No prepub releases on ' .. label .. '.') or nil
+    refresh()
+  else
+    home_items, home_page = {}, 1
+    F.set_loading('home')
+  end
   if followed_state ~= 'known' and followed_state ~= 'failed' then
     ensure_follows(function()
       load_recent(UI.recent_offset, auto) end)
     return
   end
-  local day = F.recent_day_epoch(UI.recent_offset)
-  local label = F.recent_day_label(UI.recent_offset)
-  api_get(F.events_path(day, day + 86400), 'Loading recent releases...',
+  api_get(F.events_path(day, day + 86400),
+    not cached and 'Loading recent releases...' or nil,
     function(data, err)
       if not F.gen_current(gen) or home_mode ~= 'recent' then return end
       if not data then
         F.clear_loading('home')
-        status = 'Recent failed: ' .. tostring(err)
+        if not cached then  -- cached rows stay up quietly
+          status = 'Recent failed: ' .. tostring(err)
+        end
         return
       end
       local rows = {}
@@ -1517,6 +1783,7 @@ local function load_recent(offset, auto)
           rows[#rows + 1] = r
         end
       end
+      F.recent_cache_write(iso_date(day), rows)
       if auto and #rows == 0 then
         load_recent(UI.recent_offset - 1, false)
         return
@@ -1524,9 +1791,16 @@ local function load_recent(offset, auto)
       F.clear_loading('home')
       home_items = rows
       -- rolling back a day lands on its last page, like paging
-      -- back through one continuous list
-      home_page = UI.recent_land_last
-        and page_count_items(rows, 'series_list') or 1
+      -- back through one continuous list; a cache refresh keeps
+      -- the page being read instead of snapping back to 1
+      if land_last then
+        home_page = page_count_items(rows, 'series_list')
+      elseif cached then
+        home_page = math.max(1, math.min(
+          page_count_items(rows, 'series_list'), home_page))
+      else
+        home_page = 1
+      end
       UI.recent_land_last = nil
       if #rows == 0 then
         status = 'No prepub releases on ' .. label .. '.'
@@ -1535,7 +1809,10 @@ local function load_recent(offset, auto)
       else
         status = nil
       end
+      if F.invalidate_layout then F.invalidate_layout() end
+      refresh()
       F.gc()
+      F.refresh_follows_stale()
     end, { salvage_events = true })
 end
 
@@ -1982,6 +2259,7 @@ local function build_series_rows(data, series_id)
     -- This is the one description held, for the open series only.
     series_title = title_of(data.series)
     series_desc = desc_of(data.series) or series_desc
+    if series_desc then UI.series_desc_tried = true end
     local slug = field(data.series, { 'slug' })
     if slug then series_slug_current = tostring(slug) end
     series_creator = F.creator_string(data.series) or series_creator
@@ -2084,26 +2362,41 @@ end
 -- tolerant of failure (no description is a fine outcome; an error
 -- status for a missing synopsis is not). Silent: no busy label.
 F.fetch_series_desc = function(gen, sid, on_done)
-  if series_desc then if on_done then on_done() end; return end
+  if series_desc or UI.series_desc_tried then
+    UI.series_desc_tried = true
+    if on_done then on_done() end
+    return
+  end
+  if UI.series_desc_loading then return end  -- its on_done runs
+  UI.series_desc_loading = true
   api_get('/series/' .. url_encode(sid), nil, function(data)
+    UI.series_desc_loading = nil
     if not F.gen_current(gen) or series_id_current ~= sid then
       if on_done then on_done() end
       return
     end
-    if not data then if on_done then on_done() end; return end
-    local sr = type(data.series) == 'table' and data.series or data
-    series_desc = desc_of(sr) or series_desc
-    local slug = field(sr, { 'slug' })
-    if slug then series_slug_current = tostring(slug) end
-    series_creator = F.creator_string(sr) or series_creator
-    local f = field(sr, { 'following' })
-    if f ~= nil then series_following = f == true end
+    -- resolved either way: with a description the fixed reserve
+    -- stays; without one it collapses instead of skeletoning
+    -- forever
+    UI.series_desc_tried = true
+    if data then
+      local sr = type(data.series) == 'table' and data.series or data
+      series_desc = desc_of(sr) or series_desc
+      local slug = field(sr, { 'slug' })
+      if slug then series_slug_current = tostring(slug) end
+      series_creator = F.creator_string(sr) or series_creator
+      local f = field(sr, { 'following' })
+      if f ~= nil then series_following = f == true end
+    end
     F.gc()
     refresh()
     if on_done then on_done() end
   end, { background = true, on_supersede = function()
-    -- superseded (e.g. a volume tap): still run the continuation
-    -- check; it no-ops unless the series screen is current again
+    -- superseded (e.g. a volume tap): not tried yet, so the
+    -- reserve stays and returning to the series retries it;
+    -- still run the continuation check (it no-ops unless the
+    -- series screen is current again)
+    UI.series_desc_loading = nil
     if on_done then on_done() end
   end })
 end
@@ -2206,10 +2499,14 @@ end
 -- navigation supersedes it and it resumes on return. No busy
 -- label, no error popup: a failed count leaves the bare
 -- "N parts" and stops the chain rather than hammering.
-F.count_availability = function(gen, sid)
+F.count_availability = function(gen, sid, on_done)
   if screen ~= 'series' or series_id_current ~= sid
     or not F.gen_current(gen) then return end
   if UI.avail_counting == sid then return end
+  if UI.desc_prefetching == sid then
+    UI.series_bg_again = true  -- prefetch chain re-runs us after
+    return
+  end
   if pending and not pending.background then return end
   local target = nil
   local visible = F.page_rows
@@ -2224,6 +2521,7 @@ F.count_availability = function(gen, sid)
   end
   if not target then
     if UI.avail_done_n then UI.avail_done_n = nil; refresh() end
+    if on_done then on_done() end
     return
   end
   UI.avail_counting = sid
@@ -2241,6 +2539,7 @@ F.count_availability = function(gen, sid)
         target.count_tried = nil  -- transient: retry on return
       end
       F.gc()
+      if on_done then on_done() end
       return  -- endpoint failed: leave bare counts, stop the chain
     end
     local avail, expired, counted = F.count_parts(
@@ -2260,7 +2559,7 @@ F.count_availability = function(gen, sid)
       end
     end
     F.gc()  -- raw parts reply is done with; rows were stripped
-    F.count_availability(gen, sid)  -- next visible volume, if any
+    F.count_availability(gen, sid, on_done)  -- next visible volume
   end, { background = true, on_supersede = function()
     if UI.avail_counting == sid then UI.avail_counting = nil end
     target.count_tried = nil  -- interrupted: retry on return
@@ -2273,8 +2572,10 @@ F.fetch_volume_desc = function(row, gen, on_done)
     return
   end
   row.desc_tried = true
+  row.desc_loading = true
   api_get('/volumes/' .. url_encode(row.volume_id), nil,
     function(data)
+      row.desc_loading = nil
       if data then
         local vol = type(data.volume) == 'table' and data.volume or data
         row.desc = desc_of(vol) or row.desc
@@ -2290,10 +2591,99 @@ F.fetch_volume_desc = function(row, gen, on_done)
       if on_done then on_done() end
       refresh()
     end, { background = true, on_supersede = function()
-      -- superseded (e.g. download prefetch): still run the
-      -- continuation so no in-progress flag is left stuck
+      -- superseded: not tried yet (a later open/prefetch
+      -- retries), but still run the continuation so no
+      -- in-progress flag (e.g. download) is left stuck
+      row.desc_tried, row.desc_loading = nil, nil
       if on_done then on_done() end
     end })
+end
+
+-- Bound retained volume descriptions: keep the visible/next
+-- pages (and the open volume), strip the rest back to
+-- refetchable. Leaving the series frees the rows entirely.
+F.trim_volume_descs = function()
+  local keep = {}
+  if current_vol then keep[current_vol] = true end
+  if F.page_rows then
+    for _, page in ipairs({ series_page, series_page + 1 }) do
+      for _, pr in ipairs(F.page_rows(
+          series_rows, page, 'series_rows')) do
+        keep[pr.item] = true
+      end
+    end
+  end
+  local held = 0
+  for _, r in ipairs(series_rows) do
+    if r.desc then held = held + 1 end
+  end
+  if held <= C.DESC_PREFETCH_MAX then return end
+  for _, r in ipairs(series_rows) do
+    if held <= C.DESC_PREFETCH_MAX then break end
+    if r.desc and not keep[r] then
+      r.desc, r.desc_tried = nil, nil
+      held = held - 1
+    end
+  end
+end
+
+-- Prefetch volume descriptions for the visible and next pages
+-- when a series opens, so opening a volume shows its
+-- description immediately instead of shifting rows when it
+-- lands. Background chain like counting: yields to any
+-- navigation, resumes on return/paging, bounded by
+-- F.trim_volume_descs. Runs after visible-page counting.
+F.prefetch_volume_descs = function(gen, sid)
+  if screen ~= 'series' or series_id_current ~= sid
+    or not F.gen_current(gen) then return end
+  if UI.desc_prefetching == sid then return end
+  if UI.avail_counting == sid then
+    UI.series_bg_again = true
+    return
+  end
+  if pending and not pending.background then return end
+  local target = nil
+  for _, page in ipairs({ series_page, series_page + 1 }) do
+    for _, pr in ipairs(F.page_rows(
+        series_rows, page, 'series_rows')) do
+      local r = pr.item
+      if r.kind == 'vol' and r.volume_id
+          and not r.desc and not r.desc_tried then
+        target = r; break
+      end
+    end
+    if target then break end
+  end
+  if not target then
+    F.trim_volume_descs()
+    if UI.series_bg_again then
+      UI.series_bg_again = nil
+      F.series_background(gen, sid)
+    end
+    return
+  end
+  UI.desc_prefetching = sid
+  F.fetch_volume_desc(target, gen, function()
+    if UI.desc_prefetching == sid then
+      UI.desc_prefetching = nil
+    end
+    if screen ~= 'series' or series_id_current ~= sid
+        or not F.gen_current(gen) then
+      return  -- navigation won; resumes on return
+    end
+    if pending and not pending.background then return end
+    F.trim_volume_descs()
+    F.prefetch_volume_descs(gen, sid)
+  end)
+end
+
+-- Series-screen background work, in order: count the visible
+-- page's availability, then prefetch visible/next volume
+-- descriptions. Either chain yields to navigation.
+F.series_background = function(gen, sid)
+  F.count_availability(gen, sid, function()
+    F.prefetch_volume_descs(gen, sid)
+  end)
 end
 
 local function open_series(series_id, title, back, following, slug)
@@ -2305,6 +2695,8 @@ local function open_series(series_id, title, back, following, slug)
   series_title = title or 'Series'
   series_id_current = series_id
   series_creator, series_desc = nil, nil
+  UI.series_desc_tried, UI.series_desc_loading = nil, nil
+  UI.desc_prefetching, UI.series_bg_again = nil, nil
   series_slug_current = slug and tostring(slug) or nil
   series_following = following
   series_back = back or 'home'
@@ -2324,7 +2716,7 @@ local function open_series(series_id, title, back, following, slug)
           F.clear_loading('series')
           F.gc()  -- aggregate raw reply is done with
           F.fetch_series_desc(gen, series_id, function()
-            F.count_availability(gen, series_id)
+            F.series_background(gen, series_id)
           end)
           return
         end
@@ -2338,13 +2730,15 @@ local function open_series(series_id, title, back, following, slug)
             series_rows = build_series_rows(data2, series_id)
             F.avail_cache_apply(series_rows)
             if #series_rows == 0 then
+              UI.series_desc_tried = true
               status = 'No volumes in the reply.'
             else
               F.fetch_series_desc(gen, series_id, function()
-            F.count_availability(gen, series_id)
+            F.series_background(gen, series_id)
           end)
             end
           else
+            UI.series_desc_tried = true
             status = 'Series failed: ' .. tostring(err2 or err)
           end
           F.gc()
@@ -2430,11 +2824,21 @@ end
 -- Free the one volume's descriptions (its own + its parts').
 F.strip_volume_desc = function(row)
   if not row then return end
-  row.desc, row.desc_tried = nil, nil
+  row.desc, row.desc_tried, row.desc_loading = nil, nil, nil
   for _, r in ipairs(row.parts_rows or {}) do
     r.desc, r.desc_tried = nil, nil
   end
   UI.desc_cache_text, UI.desc_cache_lines = nil, nil
+end
+
+-- Free only a volume's PART descriptions; its own description
+-- stays prefetched (bounded by F.trim_volume_descs) so
+-- returning to the volume never shifts rows.
+F.strip_part_descs = function(row)
+  if not row then return end
+  for _, r in ipairs(row.parts_rows or {}) do
+    r.desc, r.desc_tried = nil, nil
+  end
 end
 
 -- Open a volume immediately and ALWAYS fresh-check its parts
@@ -2448,9 +2852,10 @@ end
 F.open_volume = function(row)
   UI.title_expanded, UI.title_expanded_key = nil, nil
   for _, r in ipairs(series_rows) do
-    if r ~= row then F.strip_volume_desc(r) end
+    if r ~= row then F.strip_part_descs(r) end
   end
   current_vol, volume_page, screen = row, 1, 'volume'
+  F.trim_volume_descs()
   status = nil
   local gen = F.bump_gen()
   F.cancel_pending()
@@ -2495,6 +2900,7 @@ local function toggle_follow()
         if series_id_current == sid then series_following = final end
         sync_follow_state(sid, slug, final)
         follows_stale = true
+        if not final then F.follows_cache_remove(sid, slug) end
         msg = final and 'Following this series.' or 'Unfollowed.'
       else
         revert()  -- failed: change the star back
@@ -2510,7 +2916,7 @@ local function toggle_follow()
         end
         status = msg
         -- a count fetch superseded by the toggle resumes now
-        F.count_availability(UI.gen, sid)
+        F.series_background(UI.gen, sid)
       end
       refresh()
     end)
@@ -3718,7 +4124,7 @@ F.popup_layout = function()
       and page_count_items(browse_items, 'browse_list') >= 3 then
     return nil  -- first pages in: background load stays quiet
   end
-  local pad, close_w = 16, is_busy and 0 or 52
+  local pad, close_w = C.POPUP_PAD, is_busy and 0 or 52
   local w = W - 2 * SIDE
   local lines = {}
   wrap_into(lines, text, 'small', w - pad * 2 - close_w)
@@ -3748,7 +4154,7 @@ F.draw_popup = function(gg)
   end
   if P.close then  -- busy/loading popup has no x
     local cx = P.close.x + math.floor(P.close.w / 2)
-    local cy = P.y + 28
+    local cy = P.y + P.pad + math.floor(line_height('small') / 2)
     local lw = { line_width = C.ICON_LW }
     gg:line(cx - 9, cy - 9, cx + 9, cy + 9, lw)
     gg:line(cx + 9, cy - 9, cx - 9, cy + 9, lw)
@@ -3781,8 +4187,13 @@ local function list_bottom()
 end
 
 -- description shown at the top of the series / volume screens: up to 5
--- small-font lines; tapping the block opens the full
--- text on the desc screen. No description -> no block, no placeholder.
+-- small-font lines; tapping the block opens the full text on
+-- the desc screen. The block's height is RESERVED at a fixed
+-- C.DESC_LINES from the moment the screen opens, with skeleton
+-- lines while the text loads: rows used to shift down when the
+-- description arrived, right under a tap aimed at a volume or
+-- part. A short description keeps the same reserve; only a
+-- confirmed "no description" collapses it.
 local function current_desc()
   if screen == 'series' then
     return series_desc
@@ -3790,6 +4201,18 @@ local function current_desc()
     return current_vol.desc
   end
   return nil
+end
+
+-- Is the fixed description reserve up on this screen?
+F.desc_reserved = function()
+  if screen == 'series' then
+    return series_desc ~= nil or not UI.series_desc_tried
+  elseif screen == 'volume' and current_vol then
+    return current_vol.desc ~= nil
+      or current_vol.desc_loading
+      or not current_vol.desc_tried
+  end
+  return false
 end
 
 -- wrapped lines for the one open description only; freed with
@@ -3803,14 +4226,15 @@ local function desc_block_lines()
     for para in (d .. '\n\n'):gmatch('(.-)\n\n') do
       wrap_into(UI.desc_cache_lines, para:gsub('%s+', ' '),
         'small', W - 2 * SIDE)
-      if #UI.desc_cache_lines > 5 then break end
+      if #UI.desc_cache_lines > C.DESC_LINES then break end
     end
   end
   local lines = UI.desc_cache_lines
   local out = {}
-  for i = 1, math.min(5, #lines) do out[i] = lines[i] end
-  if #lines > 5 then
-    out[5] = fit(out[5] .. ' ...', 'small', W - 2 * SIDE)
+  for i = 1, math.min(C.DESC_LINES, #lines) do out[i] = lines[i] end
+  if #lines > C.DESC_LINES then
+    out[C.DESC_LINES] = fit(out[C.DESC_LINES] .. ' ...',
+      'small', W - 2 * SIDE)
   end
   return out
 end
@@ -3818,10 +4242,11 @@ end
 local DESC_PAD = 16  -- same gap above and below the description text
 
 local function desc_rule_y()
-  local n = #desc_block_lines()
-  if n == 0 then return nil end
+  if not F.desc_reserved() then return nil end
+  local n = C.DESC_LINES
   local lh = line_height('small')
-  -- text block: n lines of lh with 2px leading between them
+  -- fixed reserve: n lines of lh with 2px leading between them,
+  -- whether the text is loading, short, or full
   return header_bottom() + DESC_PAD + n * lh + (n - 1) * 2 + DESC_PAD
 end
 
@@ -3837,12 +4262,23 @@ local function list_top()
 end
 
 local function draw_desc_block(gg)
+  if not F.desc_reserved() then return end
   local lines = desc_block_lines()
-  if #lines == 0 then return end
   local y = header_bottom() + DESC_PAD
-  for _, l in ipairs(lines) do
-    gg:text(SIDE, y, l, { font = font('small') })
-    y = y + line_height('small') + 2
+  if #lines == 0 then
+    -- skeleton lines in the reserved space while it loads
+    local widths = { 0.92, 0.98, 0.85, 0.95, 0.55 }
+    for i = 1, C.DESC_LINES do
+      gg:rect(SIDE, y + 4,
+        math.floor((W - 2 * SIDE) * (widths[i] or 0.8)), 12,
+        { line_width = 2 })
+      y = y + line_height('small') + 2
+    end
+  else
+    for _, l in ipairs(lines) do
+      gg:text(SIDE, y, l, { font = font('small') })
+      y = y + line_height('small') + 2
+    end
   end
   gg:line(SIDE, desc_rule_y(), W - SIDE, desc_rule_y(),
     { line_width = C.RULE_LW })
@@ -4876,7 +5312,7 @@ F.sub_back = function()
     screen = menu_back
   elseif from == 'volume' then
     UI.volume_refreshing = nil
-    F.strip_volume_desc(current_vol)
+    F.strip_part_descs(current_vol)  -- volume desc stays prefetched
     screen = 'series'
   elseif from == 'series' then
     -- leaving the series frees its rows/descriptions; reopening
@@ -4884,6 +5320,8 @@ F.sub_back = function()
     -- reload on the way back.
     series_rows, series_page = {}, 1
     series_desc, series_creator = nil, nil
+    UI.series_desc_tried, UI.series_desc_loading = nil, nil
+    UI.desc_prefetching, UI.series_bg_again = nil, nil
     current_vol, menu_part, menu_vol = nil, nil, nil
     preview_pages, desc_pages = {}, {}
     F.clear_layout_caches()
@@ -4896,8 +5334,12 @@ F.sub_back = function()
     F.gc()
   end
   if screen == 'series' and series_id_current then
-    -- counts interrupted by a volume/preview visit resume here
-    F.count_availability(UI.gen, series_id_current)
+    -- description/counts/prefetch interrupted by a volume or
+    -- preview visit resume here
+    local gen, sid = UI.gen, series_id_current
+    F.fetch_series_desc(gen, sid, function()
+      F.series_background(gen, sid)
+    end)
   end
   return true
 end
@@ -5197,7 +5639,7 @@ F.page_step_apply = function(delta)
       page_count_items(series_rows, 'series_rows'), series_page + delta))
     -- count the newly visible volumes (visible-page-first)
     if series_id_current then
-      F.count_availability(UI.gen, series_id_current)
+      F.series_background(UI.gen, series_id_current)
     end
   elseif screen == 'volume' and current_vol then
     volume_page = math.max(1, math.min(
@@ -5255,7 +5697,7 @@ F.page_jump = function(dir)
     elseif screen == 'series' then
       series_page = target
       if series_id_current then
-        F.count_availability(UI.gen, series_id_current)
+        F.series_background(UI.gen, series_id_current)
       end
     elseif screen == 'volume' then volume_page = target
     elseif screen == 'preview' then preview_page = target end

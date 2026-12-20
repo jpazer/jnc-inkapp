@@ -102,6 +102,18 @@ __TEST = { crc32=crc32, safe_filename=safe_filename, clean_part_xhtml=clean_part
   header_layout=F.header_layout,
   current_header_layout=F.current_header_layout,
   count_parts=F.count_parts, count_availability=F.count_availability,
+  prefetch_volume_descs=F.prefetch_volume_descs,
+  series_background=F.series_background,
+  trim_volume_descs=F.trim_volume_descs,
+  desc_reserved=F.desc_reserved, desc_rule_y=desc_rule_y,
+  draw_desc_block=draw_desc_block,
+  follows_cache_read=F.follows_cache_read,
+  follows_cache_write=F.follows_cache_write,
+  follows_cache_apply=F.follows_cache_apply,
+  recent_cache_read=F.recent_cache_read,
+  recent_cache_write=F.recent_cache_write,
+  recent_cache_dates=F.recent_cache_dates,
+  log_out=log_out,
   avail_cache_apply=F.avail_cache_apply,
   avail_cache_read=F.avail_cache_read,
   avail_cache_flush=F.avail_cache_flush,
@@ -468,6 +480,7 @@ agg_many = lua.eval(
     "volumes={{volume={id='VOL-1',title='Test Series Volume 1',totalParts=18,"
     "publishing='2026-06-20T00:00:00Z'},parts={%s}}}}" % parts_lua)
 rows_many = T.build_series_rows(agg_many, 'SER-1')
+rows_many[1].desc_tried = True  # no desc: reserve collapsed (v0.4.6)
 T.set_state(lua.table(screen='volume', status=long_status,
                       current_vol=rows_many[1], volume_page=1))
 gg, rec = mock_gg()
@@ -1124,7 +1137,9 @@ assert 'Volume 3 Part 7' in items[0].sub, items[0].sub
 st = T.get_status() or ''
 assert 'incomplete' in st and '{' not in st and 'legacyId' not in st, st
 print("recent truncated-reply OK:", st)
-# total garbage: clean error, no JSON dump
+# total garbage: clean error, no JSON dump (cache cleared:
+# with cached rows a failed refresh stays quiet, v0.4.6)
+lua.execute("STORAGE['recent-cache.txt'] = nil")
 R[ev_day_url('2025-12-19')] = resp('{"events":[{"legacyId":""')
 T.load_recent(-1)
 st = T.get_status() or ''
@@ -1223,14 +1238,15 @@ assert any(y == 62 for (x, y, t) in texts), texts[:4]
 assert not any(t == 'following' for (x, y, t) in texts), texts
 assert T.header_action() == 'star_filled'
 assert button_icons() == []  # back in header, button_icons()
-# description padding: same gap above and below the text
+# description reserve (v0.4.6): fixed 5-line height even for a
+# one-line description, so rows never shift when text arrives
 rules = sorted(sh[2] for sh in rec['shapes']
                if sh[0] == 'line' and sh[1] == 24 and sh[3] == 456)
 desc_text = [(x, y, t) for (x, y, t) in texts if t.startswith('A certain')]
 assert len(rules) >= 2 and desc_text, (rules, texts[:6])
-assert desc_text[0][1] - rules[0] == rules[1] - (desc_text[0][1] + 22), \
-    (rules, desc_text)
-print("two-line title, star button, even desc padding OK:", rules, desc_text)
+assert desc_text[0][1] - rules[0] == 16, (rules, desc_text)
+assert rules[1] - rules[0] == 16 + 5 * 22 + 4 * 2 + 16, rules
+print("two-line title, star button, fixed desc reserve OK:", rules, desc_text)
 tap_row(1)  # Volume 1 -> loads its 8 parts
 assert T.get_screen() == 'volume', T.get_screen()
 vol, _ = T.get_vol()
@@ -1932,7 +1948,8 @@ stars = [sh for sh in rec['shapes'] if sh[0] == 'polygon'
 assert stars and 419 <= min(stars[0][1][0::2]) \
     and max(stars[0][1][0::2]) <= 453, stars  # star top-right
 assert button_icons() == []  # back in header  # no info, no star in the bar
-ind = [(x, y) for (x, y, t) in rec['texts'] if t == '1/5']
+ind = [(x, y) for (x, y, t) in rec['texts']
+       if t.startswith('1/') and y >= 716]
 assert ind and 716 <= ind[0][1] < 792, ind
 # star tap toggles follow
 R[follow_url] = resp('{}')
@@ -2877,15 +2894,15 @@ T.set_state(lua.table(screen='settings', status='', token='<redacted>'))
 L = T.settings_layout()
 footer = list(L.footer.values())
 assert [l.text for l in footer] == [
-    'Version 0.4.5', 'Developed by jpazer',
+    'Version 0.4.6', 'Developed by jpazer',
     'Built in conjunction with Muse (Meta AI)'], \
     [l.text for l in footer]
-assert T.C.VERSION == '0.4.5'
+assert T.C.VERSION == '0.4.6'
 assert footer[0].y > L.logout.y + L.logout.h
 assert footer[-1].y + 22 <= 716  # above nav
 gg, rec = mock_gg(); G.on_draw(None, gg)
 texts = [t for (x, y, t) in rec['texts']]
-for t in ('Version 0.4.5', 'Developed by jpazer',
+for t in ('Version 0.4.6', 'Developed by jpazer',
           'Built in conjunction with Muse (Meta AI)'):
     assert t in texts, texts
 assert not any('pair-programming' in t for t in texts)
@@ -2982,8 +2999,8 @@ print("folder choice set OK")
 # ================= v0.4.4 =================
 lua.execute("ctx.after = nil; DEFER = false; REFUSE_WRITES = {}")
 T.UI.title_expanded = None; T.UI.title_expanded_key = None
-assert T.C.VERSION == '0.4.5'
-assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.5'
+assert T.C.VERSION == '0.4.6'
+assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.6'
 
 # --- 1. availability bug: series reply has volumes+totalParts but
 # NO parts (aggregate failed -> /volumes fallback). Counts are
@@ -3193,7 +3210,7 @@ assert 'folder=Public' in (G.STORAGE['config.txt'] or '')
 T.set_state(lua.table(folder='Downloads', status=''))
 footer = list(T.settings_layout().footer.values())
 assert [l.text for l in footer] == [
-    'Version 0.4.5', 'Developed by jpazer',
+    'Version 0.4.6', 'Developed by jpazer',
     'Built in conjunction with Muse (Meta AI)']
 print("settings radios/bookshelf/centered logout OK")
 
@@ -3249,8 +3266,8 @@ print("no rail drag code OK")
 # ================= v0.4.5 =================
 lua.execute("ctx.after = nil; DEFER = false; REFUSE_WRITES = {}")
 T.UI.title_expanded = None; T.UI.title_expanded_key = None
-assert T.C.VERSION == '0.4.5'
-assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.5'
+assert T.C.VERSION == '0.4.6'
+assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.6'
 
 # --- 1. popup centered on screen (busy + error), x still closes
 T.set_state(lua.table(screen='home', status='', home_mode='follows',
@@ -3329,6 +3346,7 @@ R[ev_day_url('2025-12-19')] = resp(ev_json([
      'serie': {'id': 'SER-B', 'title': 'Beta', 'type': 'NOVEL'}}]))
 T.set_state(lua.table(followed_state='known', followed_keys=lua.table(),
                       screen='home', status=''))
+lua.execute("STORAGE['recent-cache.txt'] = nil")
 lua.execute("BUSY_LEFT = 2; BUSY_VIA_CB = false")
 T.load_recent(-1)
 assert T.get_loading() == 'home' and not T.get_status()  # retrying
@@ -3340,7 +3358,9 @@ T.load_recent(-1)
 run_timers()
 assert [i.title for i in T.get_home()[0].values()] == ['Beta']
 assert not T.get_status(), T.get_status()
-# retries exhausted: plain words, never "busy"
+# retries exhausted: plain words, never "busy" (no cache:
+# cached rows would stay up quietly instead)
+lua.execute("STORAGE['recent-cache.txt'] = nil")
 lua.execute("BUSY_LEFT = 999; BUSY_VIA_CB = false")
 T.load_recent(-1)
 run_timers()
@@ -3606,5 +3626,242 @@ body_texts = [t for (x, y, t) in rec['texts'] if y >= T.header_bottom()]
 assert 'EPUB saved' in head_texts and 'Ring Series' not in head_texts
 assert 'Ring Series' in body_texts, body_texts
 print("completion series in body OK:", done.splitlines()[:2])
+
+# ================= v0.4.6 =================
+assert T.C.VERSION == '0.4.6'
+assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.6'
+lua.execute("ctx.after = nil; DEFER = false")
+
+# --- 1. popup padding roomier
+T.set_state(lua.table(screen='home', status='Something failed.',
+                      home_mode='follows', home_items=lua.table(),
+                      home_page=1, busy=False))
+P = T.popup_layout()
+assert P.pad == 24 and T.C.POPUP_PAD == 24, P.pad
+assert P.h == 24 * 2 + len(list(P.lines.values())) * P.lh - 2
+gg, rec = mock_gg(); G.on_draw(None, gg)
+ptext = [(x, y) for (x, y, t) in rec['texts']
+         if t == 'Something failed.']
+assert ptext and ptext[0] == (P.x + 24, P.y + 24), ptext
+print("popup padding OK:", P.pad)
+
+# --- 2. description reserve: fixed height + skeleton, rows
+# never move when the text arrives (short or long)
+def vol_rows(n, prefix):
+    return lua.table_from([
+        lua.table(kind='vol', title='%s Volume %d' % (prefix, i),
+                  sub='8 parts', volume_id='%s-%d' % (prefix, i),
+                  total_parts=8, parts_rows=lua.table())
+        for i in range(1, n + 1)])
+T.set_series('Reserve Series', 'SER-RES', None)
+T.UI.series_desc_tried = None; T.UI.series_desc_loading = None
+T.set_state(lua.table(screen='series', status='',
+                      series_rows=vol_rows(10, 'Reserve'),
+                      series_page=1, series_desc=False))
+assert T.desc_reserved()
+top_loading = T.list_top()
+assert top_loading == T.header_bottom() + 16 + 5 * 22 + 4 * 2 + 16
+gg, rec = mock_gg(); G.on_draw(None, gg)
+skel = [r for r in rec['rects']
+        if T.header_bottom() < r[1] < top_loading]
+assert len(skel) == 5, skel  # skeleton lines in the reserve
+row_y_loading = T.row_y(1)[0]
+T.set_state(lua.table(series_desc='Short.'))
+T.UI.series_desc_tried = True
+assert T.list_top() == top_loading
+assert T.row_y(1)[0] == row_y_loading  # short desc: no shift
+T.set_state(lua.table(series_desc='Word ' * 200))
+assert T.list_top() == top_loading
+assert T.row_y(1)[0] == row_y_loading  # long desc: no shift
+# confirmed no description collapses the reserve
+T.set_state(lua.table(series_desc=False))
+assert not T.desc_reserved()
+assert T.list_top() == T.header_bottom()
+# volume screen: same reserve while its description loads
+vres = lua.table(kind='vol', title='Reserve Volume 1', sub='8 parts',
+                 volume_id='VOL-RES', total_parts=8,
+                 parts_rows=lua.table_from([
+                     lua.table(kind='part', title='Part 1', num=1,
+                               part_id='RES-P1')]))
+T.set_state(lua.table(screen='volume', status='',
+                      current_vol=vres, volume_page=1))
+assert T.desc_reserved()
+vtop = T.list_top()
+vres.desc = 'Short volume description.'
+vres.desc_tried = True
+assert T.list_top() == vtop
+vres.desc = None  # tried, none exists: collapse
+assert not T.desc_reserved()
+assert T.list_top() == T.header_bottom()
+print("description reserve + skeleton OK: top", top_loading)
+
+# --- 3. volume descriptions prefetch visible+next pages,
+# bounded, yields to navigation
+pf_vols = [{'id': 'VOL-PF%02d' % i,
+            'title': 'Prefetch Series Volume %d' % i,
+            'totalParts': 8, 'publishing': '2026-06-20T00:00:00Z'}
+           for i in range(1, 21)]
+R['https://labs.j-novel.club/app/v2/series/SER-PF/aggregate?format=json'] = \
+    resp(json.dumps({'series': {'id': 'SER-PF',
+                                'title': 'Prefetch Series',
+                                'type': 'NOVEL',
+                                'description': 'Series text.'},
+                     'volumes': [{'volume': v} for v in pf_vols]}))
+for i in range(1, 21):
+    R['https://labs.j-novel.club/app/v2/volumes/VOL-PF%02d/parts?limit=100&format=json' % i] = \
+        resp(parts_json(1, 8, 'PF%02d' % i))
+    R['https://labs.j-novel.club/app/v2/volumes/VOL-PF%02d?format=json' % i] = \
+        resp(json.dumps({'volume': {
+            'id': 'VOL-PF%02d' % i,
+            'description': 'Volume %d text.' % i}}))
+lua.execute("STORAGE['avail-cache.txt'] = nil; REQUESTS = {}")
+T.open_series('SER-PF', 'Prefetch Series', 'home', False)
+pf_rows = list(T.get_series()[0].values())
+pf_visible = len(list(T.page_rows(T.get_series()[0], 1,
+                                  'series_rows').values()))
+pf_next = len(list(T.page_rows(T.get_series()[0], 2,
+                               'series_rows').values()))
+pf_want = pf_visible + pf_next
+assert all(r.desc for r in pf_rows[:pf_want]), \
+    [bool(r.desc) for r in pf_rows]
+assert all(not r.desc and not r.desc_tried
+           for r in pf_rows[pf_want:])
+desc_reqs = [u for u in G.REQUESTS.values()
+             if '/volumes/VOL-PF' in u and '/parts?' not in u]
+assert len(desc_reqs) == pf_want, desc_reqs
+print("volume desc prefetch visible+next OK:", pf_want, "of 20")
+# bounded: trim keeps visible/next, strips the rest
+for r in pf_rows:
+    r.desc = r.desc or 'held'
+    r.desc_tried = True
+T.trim_volume_descs()
+held = [r for r in pf_rows if r.desc]
+assert len(held) <= T.C.DESC_PREFETCH_MAX, len(held)
+assert all(r.desc for r in pf_rows[:pf_want])
+print("volume desc bound OK:", len(held), "held")
+# yields: navigation supersedes a prefetch; it resumes after
+lua.execute("DEFER = true; DEFERRED = {}")
+yld_rows = vol_rows(3, 'YieldDesc')
+T.set_series('YieldDesc Series', 'SER-YD', None)
+T.UI.series_desc_tried = True
+T.set_state(lua.table(screen='series', status='',
+                      series_rows=yld_rows, series_page=1,
+                      series_desc='d', followed_state='known',
+                      followed_keys=lua.table()))
+for i in range(1, 4):
+    R['https://labs.j-novel.club/app/v2/volumes/YieldDesc-%d?format=json' % i] = \
+        resp(json.dumps({'volume': {'id': 'YieldDesc-%d' % i,
+                                    'description': 'yd %d' % i}}))
+T.prefetch_volume_descs(T.get_gen(), 'SER-YD')
+assert lua.eval('#DEFERRED') == 1
+T.load_recent(-1)  # user navigates away mid-prefetch
+flush_deferred()
+yld = list(yld_rows.values())
+assert not yld[0].desc and not yld[0].desc_tried  # retryable
+lua.execute("DEFER = false")
+T.set_state(lua.table(screen='series', status='',
+                      series_rows=yld_rows, series_page=1))
+T.prefetch_volume_descs(T.get_gen(), 'SER-YD')
+assert all(r.desc for r in yld)
+print("volume desc prefetch yields + resumes OK")
+
+# --- 4. Followed cache: instant render, silent refresh in
+# place (page preserved), bounded, owner-checked
+cache_rows = lua.table_from([
+    lua.table(id='SER-C%02d' % i, slug='c%02d' % i,
+              title='Cached %02d' % i, sub='Author C',
+              author_sub='Author C', following=True)
+    for i in range(1, 31)])
+T.follows_cache_write(cache_rows)
+assert 'Cached 01' in G.STORAGE['follows-cache.txt']
+R['https://labs.j-novel.club/app/v2/series?limit=100&skip=0&format=json'] = \
+    resp(json.dumps({'series': [
+        {'id': 'SER-C%02d' % i, 'title': 'Fresh %02d' % i,
+         'type': 'NOVEL',
+         'creators': [{'name': 'Author F', 'role': 'AUTHOR'}]}
+        for i in range(1, 31)], 'pagination': {'lastPage': True}}))
+R[ev_range_url('2025-12-13', '2025-12-17')] = resp(ev_json([]))
+R[ev_range_url('2025-12-17', '2025-12-21')] = resp(ev_json([]))
+lua.execute("DEFER = true; DEFERRED = {}")
+T.set_state(lua.table(screen='home', status='', home_mode='follows',
+                      followed_state='unknown'))
+T.load_follows()
+assert T.get_loading() is None  # no skeleton over cached rows
+assert T.popup_layout() is None  # silent: no busy popup
+assert [i.title for i in T.get_home()[0].values()][:2] == \
+    ['Cached 01', 'Cached 02']
+T.page_step(1)  # user pages while the refresh runs
+page_during = T.page_layout().page
+assert page_during == 2
+flush_deferred()
+lua.execute("DEFER = false")
+assert [i.title for i in T.get_home()[0].values()][:2] == \
+    ['Fresh 01', 'Fresh 02']
+assert T.page_layout().page == page_during  # updated in place
+assert 'Fresh 01' in G.STORAGE['follows-cache.txt']
+print("followed cache instant + silent refresh OK")
+# bounded + another account's cache is ignored
+T.follows_cache_write(lua.table_from([
+    lua.table(id='SER-B%d' % i, title='Bound %d' % i, sub='')
+    for i in range(150)]))
+assert len(list(T.follows_cache_read()[0].values())) == 100
+lua.execute("STORAGE['follows-cache.txt'] = "
+            "'owner\\tsomeone-else\\t1766188800\\n"
+            "SER-X\\t\\t\\tOther\\t\\t\\t\\t0\\n'")
+assert T.follows_cache_read() is None
+print("followed cache bounded + owner check OK")
+
+# --- 4b. Recent cache: today/yesterday instant, stale day
+# rolls off, bounded
+today, yesterday = T.recent_cache_dates()
+assert (today, yesterday) == ('2025-12-20', '2025-12-19')
+T.recent_cache_write(yesterday, lua.table_from([
+    lua.table(id='SER-RC', title='Cached Recent', sub='Volume 1 Part 1',
+              following=True)]))
+T.recent_cache_write(today, lua.table_from([
+    lua.table(id='SER-RT', title='Cached Today', sub='Volume 2 Part 1')]))
+assert [r.title for r in T.recent_cache_read(yesterday)[0].values()] == \
+    ['Cached Recent']
+assert [r.title for r in T.recent_cache_read(today)[0].values()] == \
+    ['Cached Today']  # writing today kept yesterday
+assert T.recent_cache_read('2025-12-18') is None  # rolled off
+before = G.STORAGE['recent-cache.txt']
+T.recent_cache_write('2025-12-18', lua.table_from([
+    lua.table(id='SER-OLD', title='Old', sub='x')]))
+assert G.STORAGE['recent-cache.txt'] == before  # stale day not kept
+R[ev_day_url('2025-12-19')] = resp(ev_json([
+    {'details': 'Prepub Publishing', 'launch': '2025-12-19T15:00:00Z',
+     'name': 'Fresh Recent: Volume 1 Part 2',
+     'serie': {'id': 'SER-RC', 'title': 'Fresh Recent',
+               'type': 'NOVEL'}}]))
+lua.execute("DEFER = true; DEFERRED = {}")
+T.set_state(lua.table(screen='home', status='',
+                      followed_state='known',
+                      followed_keys=lua.table()))
+T.load_recent(-1)
+assert T.get_loading() is None and T.popup_layout() is None
+assert [i.title for i in T.get_home()[0].values()] == ['Cached Recent']
+flush_deferred()
+lua.execute("DEFER = false")
+assert [i.title for i in T.get_home()[0].values()] == ['Fresh Recent']
+assert 'Fresh Recent' in G.STORAGE['recent-cache.txt']
+assert 'Cached Today' in G.STORAGE['recent-cache.txt']
+T.recent_cache_write(yesterday, lua.table_from([
+    lua.table(id='SER-RB%d' % i, title='Bound %d' % i, sub='x')
+    for i in range(150)]))
+assert len(list(T.recent_cache_read(yesterday)[0].values())) == 100
+print("recent cache instant + day roll + bounded OK")
+
+# --- 5. logout clears account caches (download history stays)
+lua.execute("STORAGE['follows-cache.txt'] = 'x'; "
+            "STORAGE['recent-cache.txt'] = 'x'; "
+            "STORAGE['avail-cache.txt'] = 'x'")
+T.set_state(lua.table(screen='settings', status='', token='tok'))
+T.log_out()
+assert G.STORAGE['follows-cache.txt'] is None
+assert G.STORAGE['recent-cache.txt'] is None
+assert G.STORAGE['avail-cache.txt'] is None
+assert T.get_screen() == 'login'
+print("logout clears account caches OK")
 
 print("ALL TESTS PASSED")

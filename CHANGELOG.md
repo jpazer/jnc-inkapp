@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.4.6
+- Popup padding roomier
+- Description space reserved with skeleton lines (rows never shift)
+- Volume descriptions prefetch for visible/next pages
+- Followed + Recent (today/yesterday) cached on card, instant render, silent refresh
+- Logout clears account caches
+
 ## v0.4.5
 - Notification/error popup centered on screen
 - Preview sub-header: series line 1, volume line 2
