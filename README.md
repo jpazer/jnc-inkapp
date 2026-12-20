@@ -1,4 +1,4 @@
-# J-Novel Club prepub reader — Xteink Licorice InkApp (v0.4.3)
+# J-Novel Club prepub reader — Xteink Licorice InkApp (v0.4.4)
 
 Unofficial InkApp for the Xteink X4 Pro / X4 Classic on stock XTOS Licorice
 firmware. It logs into **your own** J-Novel Club account and downloads
@@ -26,6 +26,33 @@ decisions by jpazer, with on-device testing on the Xteink X4 Pro.
 
 ## What it does
 
+- v0.4.4: **feedback round.** Volume availability is fixed:
+  on-device the series reply carried volumes with part counts
+  but no parts (the aggregate reply truncates at the response
+  cap, or the volumes fallback answers), so rows showed a bare
+  "8 parts" with no available/expired suffix. The app now
+  fetches each such volume's parts silently in the background,
+  counts readable/expired, and keeps only the counts — the
+  part rows are stripped, so memory stays flat. The
+  description page header shows the whole title in a smaller
+  font instead of truncating it, and tapping any truncated
+  top title expands it the same way (tap again to collapse;
+  back/star/download zones and list rows are unaffected). The
+  preview header names the series and volume under "Part N
+  preview", and preview text fills the space above the
+  pagination on every page (the part-description reserve now
+  applies to page 1 only; still five pages max). All bottom
+  status text — loading, busy, errors, notices — is the popup
+  box over the content: busy/loading has no x and hides when
+  done, errors keep the x and 20-second auto-dismiss.
+  Settings' folder choice is radio rows (circle + label,
+  filled dot on the selected folder), Log out is centered,
+  and the text is trimmed to "Open downloaded books from the
+  Xteink Bookshelf." Browse renders loaded-so-far series as
+  each chunk arrives instead of waiting for the whole catalog,
+  with "+" totals while loading. The A-Z rail is tap-only
+  again — touch-drag is removed entirely (it broke the app
+  and was too slow); paging swipes are unchanged.
 - v0.4.3: **feedback round.** The download-folder choice is back
   in Settings — Downloads / Documents / Public (never Books,
   confirmed unwritable), persisted, with the Settings fact line
@@ -279,9 +306,9 @@ decisions by jpazer, with on-device testing on the Xteink X4 Pro.
 
 ## Install
 
-1. Copy `jnovel-0.4.1.xtapp` to the reader's SD card (root is fine), via USB.
+1. Copy `jnovel-0.4.4.xtapp` to the reader's SD card (root is fine), via USB.
 2. On the reader open **All Files**, choose the **All** filter (Books /
-   Images / Other hide app packages), tap `jnovel-0.4.1.xtapp`, then **Install**.
+   Images / Other hide app packages), tap `jnovel-0.4.4.xtapp`, then **Install**.
 3. Open **J-Novel Club** from the Ink App drawer. Make sure Wi-Fi is on.
 4. First run: tap **Log in**, enter your J-Novel Club email/username, then
    your password (hidden entry; tap the eye toggle on the login screen
@@ -325,9 +352,9 @@ mentioning Cloudflare means it didn't — try again, or another network).
 
 ## Source
 
-- `app/index.lua` — the whole app (single file, ~4,500 lines)
+- `app/index.lua` — the whole app (single file, ~5,000 lines)
 - `app/manifest.json`, `app/icon.png`
-- Rebuild: `python3 xtpack.py app -o jnovel-0.4.1.xtapp` using `xtpack.py`
+- Rebuild: `python3 xtpack.py app -o jnovel-0.4.4.xtapp` using `xtpack.py`
   from the touch-licorice-apps repo (needs the `cryptography` pip package).
 
 Not affiliated with J-Novel Club or Xteink. For personal use with your own

@@ -84,6 +84,19 @@
 -- Error/status text stays ~15s. Completion text is spaced lines
 -- with a padded Go to series button; Settings facts wrap within
 -- the margins with more spacing and a maker blurb.
+-- v0.4.4: volume availability counts are fetched per volume
+-- (counts only, part rows stripped) when the series reply carries
+-- volumes without parts -- the on-device "8 parts" with no
+-- available/expired suffix; description header shows the whole
+-- title in a smaller font; preview header names series + volume
+-- and preview text fills above the pagination; tapping a
+-- truncated top title expands it (tap again collapses); ALL
+-- bottom status text (busy/loading/errors/notices) is the popup
+-- box (busy has no x and hides when done, errors keep x + 20s);
+-- Settings folder choice is radio rows, Log out centered;
+-- Browse renders loaded-so-far series as chunks arrive with
+-- "+" totals while loading; rail drag removed (tap only -- it
+-- broke the app and was too slow), paging swipes unchanged.
 -- v0.4.3: download-folder choice returns in Settings
 -- (Downloads/Documents/Public; Books stays out, confirmed
 -- unwritable); content fills the freed bottom space on every
@@ -125,7 +138,7 @@ local BTN_Y = H - BTN_H - 8   -- nav bar is the bottom-most element
 -- C/UI/F group constants, v0.3.7 state and helpers: the main chunk is
 -- near Lua's 200-local limit, so new names live in these tables.
 local C = {
-  VERSION = '0.4.3',  -- single source; manifest.json must match
+  VERSION = '0.4.4',  -- single source; manifest.json must match
   FOLDERS = { 'Downloads', 'Documents', 'Public' },  -- Books: unwritable
   PAGE_H = 42,        -- page-indicator strip, ABOVE the nav bar (fat-thumb)
   ROW_PAD = 14,       -- equal padding above title / below sub-line
@@ -242,7 +255,7 @@ F.free_browse = function()
   browse_post_failed = false
   UI.browse_all, UI.browse_loading, UI.browse_letter = nil, nil, nil
   UI.browse_index, UI.browse_index_n, UI.browse_index_items = nil, nil, nil
-  UI.rail_target, UI.rail_drag = nil, nil
+  UI.rail_target = nil
   F.clear_layout_caches()
   if had then F.gc() end
 end
@@ -278,6 +291,7 @@ local function refresh() pcall(function() ctx:invalidate() end) end
 F.bump_gen = function()
   UI.gen = (UI.gen or 0) + 1
   UI.flash = nil
+  UI.title_expanded, UI.title_expanded_key = nil, nil
   return UI.gen
 end
 F.gen_current = function(gen) return gen == UI.gen end
@@ -854,7 +868,12 @@ local function part_row(p, ctx_series_id, volume, keep_desc)
     or field(p, { 'launch', 'date', 'start' })
   local now = now_sec()
   local lt = parse_time(launch)
-  local et = expiration_epoch(volume)
+  -- a direct expiry field, when the payload carries one, wins over
+  -- the publishing-date computation (field names vary by endpoint)
+  local exp_field = field(part, { 'expiration', 'expiry',
+    'expirationDate', 'prepubExpiration', 'expiresAt', 'expires' })
+    or field(p, { 'expiration', 'expiry', 'expirationDate' })
+  local et = parse_time(exp_field) or expiration_epoch(volume)
   local expiration = et and iso_date(et) or nil
   local owned = volume and field(volume, { 'owned' }) == true
   local preview = field(part, { 'preview' }) == true
@@ -1610,11 +1629,30 @@ local function load_browse_more(on_done)
           if on_done then on_done() end
           return
         end
+        -- PROGRESSIVE: loaded-so-far series render immediately as
+        -- chunks arrive; never wait for the whole catalog. The
+        -- skeleton clears with the first chunk, a pending rail
+        -- jump lands as soon as its letter has loaded (chunks
+        -- arrive A-Z, so its start index is already stable), and
+        -- layout/page caches were invalidated above so page
+        -- totals and starts track the growing catalog.
+        local jumped = false
+        if UI.browse_letter then
+          local l = UI.browse_letter
+          if F.browse_jump(l) then
+            UI.browse_letter, UI.rail_target = nil, nil
+            jumped = true
+          end
+        end
+        if #browse_items > 0 and not UI.browse_letter then
+          F.clear_loading('browse')
+        end
         if not browse_done and (UI.browse_all or added < 14) and tries > 1 then
-          -- redraw on the first chunk (replaces the skeleton) and
-          -- then only every few chunks: a full e-ink redraw per
-          -- 50-series chunk made the catalog load crawl
-          if chunks == 1 or chunks % 4 == 0 then
+          -- throttled redraws: first chunk (replaces the
+          -- skeleton), a landed rail jump, then every third
+          -- chunk -- a full e-ink redraw per 50-series chunk
+          -- made the catalog load crawl
+          if chunks == 1 or jumped or chunks % 3 == 0 then
             F.gc()
             refresh()
           end
@@ -1651,7 +1689,11 @@ local function open_browse()
   if #browse_items == 0 then F.set_loading('browse') end
   ensure_follows(function()
     if not F.gen_current(gen) then return end  -- switched away
-    F.clear_loading('browse')
+    -- skeleton stays until the first chunk lands (progressive:
+    -- rows then render chunk by chunk, totals marked with +)
+    if #browse_items > 0 or browse_done then
+      F.clear_loading('browse')
+    end
     if not UI.browse_letter then UI.rail_target = nil end
     if not browse_done then
       -- load the WHOLE catalog in background chunks so page totals
@@ -1727,27 +1769,59 @@ end
 
 ------------------------------------------------------------------ series: volumes and parts
 
--- sub-line for a volume row: how many parts, and how many are readable
--- now when that differs. Counts come from the aggregate's parts or the
--- volume's totalParts field, so no per-volume request is needed.
+-- sub-line for a volume row: how many parts, and how many are
+-- readable now. Counts come from parts embedded in the series
+-- reply, from a count field on the volume, or from the silent
+-- per-volume count fetch (F.count_availability) -- which keeps
+-- ONLY the counts, never the part rows (memory). On-device the
+-- series reply carried volumes with totalParts but no parts
+-- (aggregate truncated at the response cap, or the /volumes
+-- fallback), so rows showed a bare "8 parts" with no
+-- available/expired suffix: that missing-parts path is what the
+-- count fetch fills in.
 local function volume_sub(vrow)
   local parts = vrow.parts_rows or {}
   local total = vrow.total_parts
   if #parts > 0 then total = math.max(total or 0, #parts) end
   if not total or total == 0 then return '' end
   local head = total .. (total == 1 and ' part' or ' parts')
-  if #parts == 0 then return head end  -- counts unknown yet
-  local avail, expired = 0, 0
-  for _, r in ipairs(parts) do
-    if not r.locked then avail = avail + 1
-    elseif tostring(r.note or ''):match('^expired') then
-      expired = expired + 1
+  local avail, expired, counted = vrow.avail_count,
+    vrow.expired_count, vrow.counted_parts
+  if avail == nil and #parts > 0 then
+    avail, expired, counted = 0, 0, #parts
+    for _, r in ipairs(parts) do
+      if not r.locked then avail = avail + 1
+      elseif tostring(r.note or ''):match('^expired') then
+        expired = expired + 1
+      end
     end
   end
+  if avail == nil then return head end  -- counts not fetched yet
   if avail >= total then return head .. ' · all available' end
   if avail > 0 then return head .. ' · ' .. avail .. ' available' end
-  if expired >= #parts then return head .. ' · all expired' end
+  if counted and counted > 0 and (expired or 0) >= counted then
+    return head .. ' · all expired'
+  end
   return head .. ' · none available yet'
+end
+
+-- Count readable/expired parts in a raw parts list WITHOUT
+-- retaining any part row: transient rows are built, counted and
+-- dropped (stripped-field discipline; only numbers survive).
+F.count_parts = function(list, series_id, vrow)
+  local avail, expired, counted, seen = 0, 0, 0, {}
+  for _, p in ipairs(list or {}) do
+    local r = part_row(p, series_id, vrow)
+    if r and not seen[r.part_id] then
+      seen[r.part_id] = true
+      counted = counted + 1
+      if not r.locked then avail = avail + 1
+      elseif tostring(r.note or ''):match('^expired') then
+        expired = expired + 1
+      end
+    end
+  end
+  return avail, expired, counted
 end
 
 -- Distinguishing volume label: full title minus the repeated
@@ -1833,8 +1907,18 @@ local function build_series_rows(data, series_id)
   for _, v in ipairs(volumes) do
     if type(v) == 'table' then
       -- aggregate wraps each volume: {volume = {...}, parts = [...]}
+      -- (the /volumes fallback carries no parts at all; the count
+      -- fetch below fills availability in for those rows)
       local vol = type(v.volume) == 'table' and v.volume or v
-      local parts = type(v.parts) == 'table' and v.parts or {}
+      local parts = {}
+      for _, src in ipairs({ v, vol }) do
+        for _, k in ipairs({ 'parts', 'partList', 'prepubParts' }) do
+          if type(src[k]) == 'table' and #src[k] > 0 then
+            parts = src[k]; break
+          end
+        end
+        if #parts > 0 then break end
+      end
       local total = tonumber(field(vol,
         { 'totalParts', 'total_parts', 'partCount', 'partsCount', 'numParts' }))
       local pub = field(vol, { 'publishing', 'publishingDate' })
@@ -1875,6 +1959,28 @@ local function build_series_rows(data, series_id)
       -- otherwise tapping the volume fetches them (replacing, not adding)
       vrow.loaded = #vrow.parts_rows > 0
         and (not total or #vrow.parts_rows >= total)
+      if #vrow.parts_rows > 0 then
+        -- availability counts survive even if the part rows are
+        -- later stripped; numbers only, no retained rows
+        local avail, expired, counted = 0, 0, #vrow.parts_rows
+        for _, r in ipairs(vrow.parts_rows) do
+          if not r.locked then avail = avail + 1
+          elseif tostring(r.note or ''):match('^expired') then
+            expired = expired + 1
+          end
+        end
+        vrow.avail_count, vrow.expired_count = avail, expired
+        vrow.counted_parts = counted
+      else
+        -- a count carried on the volume object itself, if any
+        local ac = tonumber(field(vol, { 'availableParts',
+          'readableParts', 'availableCount', 'partsAvailable' }))
+        if ac then
+          vrow.avail_count = math.floor(ac)
+          vrow.counted_parts = total
+          vrow.expired_count = 0
+        end
+      end
       vrow.sub = volume_sub(vrow)
       rows[#rows + 1] = vrow
     end
@@ -1885,11 +1991,14 @@ end
 -- Description detail, fetched only on the page that shows it and
 -- tolerant of failure (no description is a fine outcome; an error
 -- status for a missing synopsis is not). Silent: no busy label.
-F.fetch_series_desc = function(gen, sid)
-  if series_desc then return end
+F.fetch_series_desc = function(gen, sid, on_done)
+  if series_desc then if on_done then on_done() end; return end
   api_get('/series/' .. url_encode(sid), nil, function(data)
-    if not F.gen_current(gen) or series_id_current ~= sid then return end
-    if not data then return end
+    if not F.gen_current(gen) or series_id_current ~= sid then
+      if on_done then on_done() end
+      return
+    end
+    if not data then if on_done then on_done() end; return end
     local sr = type(data.series) == 'table' and data.series or data
     series_desc = desc_of(sr) or series_desc
     local slug = field(sr, { 'slug' })
@@ -1899,7 +2008,81 @@ F.fetch_series_desc = function(gen, sid)
     if f ~= nil then series_following = f == true end
     F.gc()
     refresh()
-  end)
+    if on_done then on_done() end
+  end, { on_supersede = function()
+    -- superseded (e.g. a volume tap): still run the continuation
+    -- check; it no-ops unless the series screen is current again
+    if on_done then on_done() end
+  end })
+end
+
+-- Availability counts for volume rows whose series reply carried
+-- no parts: fetch each such volume's parts silently, in row
+-- order, count readable/expired, and STRIP the part rows --
+-- only avail_count/expired_count/counted_parts (numbers) are
+-- kept on the lightweight row. One request at a time; stops
+-- when the series screen is left (a later return resumes it),
+-- and stops on the first failure rather than hammering every
+-- volume with a broken endpoint. No busy label, no error popup:
+-- a failed count just leaves the bare "N parts".
+F.count_availability = function(gen, sid)
+  if screen ~= 'series' or series_id_current ~= sid
+    or not F.gen_current(gen) then return end
+  if UI.avail_counting == sid then return end
+  local target = nil
+  for _, r in ipairs(series_rows) do
+    if r.kind == 'vol' and r.volume_id and r.avail_count == nil
+      and not r.count_tried and (r.total_parts or 0) > 0
+      and #(r.parts_rows or {}) == 0 then
+      target = r; break
+    end
+  end
+  if not target then return end
+  UI.avail_counting = sid
+  target.count_tried = true
+  api_get('/volumes/' .. url_encode(target.volume_id)
+    .. '/parts?limit=100', nil, function(data, err)
+    if UI.avail_counting == sid then UI.avail_counting = nil end
+    if not F.gen_current(gen) or screen ~= 'series'
+      or series_id_current ~= sid then
+      target.count_tried = nil  -- resume on return to the series
+      return
+    end
+    if not data then
+      F.gc()
+      return  -- endpoint failed: leave bare counts, stop the chain
+    end
+    local avail, expired, counted = F.count_parts(
+      as_list(data, { 'parts', 'items', 'data' }), sid, target)
+    if counted > 0 then
+      target.avail_count, target.expired_count = avail, expired
+      target.counted_parts = counted
+      target.total_parts = math.max(target.total_parts or 0, counted)
+      target.sub = volume_sub(target)
+      if F.invalidate_layout then F.invalidate_layout() end
+      UI.avail_done_n = (UI.avail_done_n or 0) + 1
+      -- progressive but throttled redraws (e-ink): first count,
+      -- then every fourth; the final one always lands below
+      if UI.avail_done_n == 1 or UI.avail_done_n % 4 == 0 then
+        refresh()
+      end
+    end
+    F.gc()  -- raw parts reply is done with; rows were stripped
+    local more = false
+    for _, r in ipairs(series_rows) do
+      if r.kind == 'vol' and r.avail_count == nil
+        and not r.count_tried then more = true; break end
+    end
+    if more then
+      F.count_availability(gen, sid)
+    else
+      UI.avail_done_n = nil
+      refresh()
+    end
+  end, { on_supersede = function()
+    if UI.avail_counting == sid then UI.avail_counting = nil end
+    target.count_tried = nil  -- interrupted: retry on return
+  end })
 end
 
 F.fetch_volume_desc = function(row, gen, on_done)
@@ -1957,7 +2140,9 @@ local function open_series(series_id, title, back, following, slug)
           series_rows = rows
           F.clear_loading('series')
           F.gc()  -- aggregate raw reply is done with
-          F.fetch_series_desc(gen, series_id)
+          F.fetch_series_desc(gen, series_id, function()
+            F.count_availability(gen, series_id)
+          end)
           return
         end
       end
@@ -1971,7 +2156,9 @@ local function open_series(series_id, title, back, following, slug)
             if #series_rows == 0 then
               status = 'No volumes in the reply.'
             else
-              F.fetch_series_desc(gen, series_id)
+              F.fetch_series_desc(gen, series_id, function()
+            F.count_availability(gen, series_id)
+          end)
             end
           else
             status = 'Series failed: ' .. tostring(err2 or err)
@@ -2014,6 +2201,17 @@ local function load_volume_parts(row, on_done)
       end
       row.parts_rows = fresh
       row.loaded = true
+      if #fresh > 0 then
+        local avail, expired = 0, 0
+        for _, r in ipairs(fresh) do
+          if not r.locked then avail = avail + 1
+          elseif tostring(r.note or ''):match('^expired') then
+            expired = expired + 1
+          end
+        end
+        row.avail_count, row.expired_count = avail, expired
+        row.counted_parts = #fresh
+      end
       if #fresh > 0 then row.total_parts = math.max(row.total_parts or 0, #fresh) end
       row.sub = volume_sub(row)
       if current and #fresh == 0 then
@@ -2037,6 +2235,7 @@ end
 -- Open a volume immediately; skeleton rows while parts load, and
 -- the volume description is fetched on this page only.
 F.open_volume = function(row)
+  UI.title_expanded, UI.title_expanded_key = nil, nil
   for _, r in ipairs(series_rows) do
     if r ~= row then F.strip_volume_desc(r) end
   end
@@ -2102,6 +2301,8 @@ local function toggle_follow()
             series_following, slug)
         end
         status = msg
+        -- a count fetch superseded by the toggle resumes now
+        F.count_availability(UI.gen, sid)
       end
       refresh()
     end)
@@ -2438,7 +2639,7 @@ F.reset_flags = function()
   pending = nil
   UI.loading, UI.dl_progress, UI.dl_pending = nil, nil, nil
   UI.browse_loading, UI.page_pending, UI.page_queue = nil, nil, nil
-  UI.rail_target, UI.rail_drag, UI.flash, UI.follow_pending = nil, nil, nil, nil
+  UI.rail_target, UI.flash, UI.follow_pending = nil, nil, nil
   F.clear_layout_caches()
   F.gc()
 end
@@ -2838,15 +3039,24 @@ end
 
 -- paragraphs -> at most PREVIEW_PAGES pages of wrapped lines.
 -- Returns pages, capped (true when text continues past the preview).
--- Room for the end-of-preview card is reserved on every page so the last
--- page's text never runs under it.
+-- Text fills everything above the pagination;
+-- the part-description block (extra_top) is reserved on page 1
+-- ONLY -- reserving it on every page left empty space above
+-- the pagination on pages 2-5 -- and only the LAST page
+-- reserves room for the end-of-preview card.
 local function preview_paginate(paras, extra_top)
   local lh = line_height('medium') + 6
-  local top = header_bottom() + 22 + (extra_top or 0)
-  -- fill the page; only the LAST page reserves room for the end card
-  local per = math.max(4, math.floor((BTN_Y - 16 - top) / lh))
-  local per_last = math.max(3, math.floor((BTN_Y - 88 - top) / lh))
-  local limit = per * (PREVIEW_PAGES - 1) + per_last
+  local top = header_bottom() + 22
+  local function lines_in(height)
+    -- last line's text (lh - 6 tall) must end in the height
+    return math.max(3, math.floor((height + 6) / lh))
+  end
+  -- sub-screen content bottom (list_bottom is defined later)
+  local content_bottom = BTN_Y - C.CONTENT_GAP
+  local per = lines_in(content_bottom - top)
+  local per_first = lines_in(content_bottom - top - (extra_top or 0))
+  local per_last = lines_in(BTN_Y - 72 - 8 - top)  -- end card
+  local limit = per_first + per * (PREVIEW_PAGES - 2) + per_last
   local lines = {}
   local capped = false
   for _, para in ipairs(paras) do
@@ -2860,7 +3070,8 @@ local function preview_paginate(paras, extra_top)
   if #lines > limit then capped = true end
   local pages, i = {}, 1
   for p = 1, PREVIEW_PAGES do
-    local cap = p < PREVIEW_PAGES and per or per_last
+    local cap = p == 1 and per_first
+      or (p < PREVIEW_PAGES and per or per_last)
     local page = {}
     for _ = 1, cap do
       if i > #lines then break end
@@ -3014,25 +3225,78 @@ F.header_left_reserve = function()
 end
 F.header_back_cx = function() return SIDE + 18 end
 
-local function header_title_lines(title, reserve, left)
-  local width = W - 2 * SIDE - (reserve or 0) - (left or 0)
-  local lines = {}
-  wrap_into(lines, tostring(title or ''), 'large', width)
-  if #lines == 0 then lines = { '' } end
-  if #lines > 2 then
-    lines[2] = fit(lines[2] .. ' ' .. table.concat(lines, ' ', 3),
+-- Header layout, one source for drawing, height and tap zones.
+-- Classic: large title, at most two lines, truncated with "~"
+-- past that; one-line subtitle. Two whole-title cases use the
+-- smaller medium font and wrap without truncation: the
+-- description page (its header is the whole title, always) and
+-- a truncated top title the user tapped to expand (tap again
+-- collapses; list rows are unaffected). The preview subtitle
+-- (series + volume) wraps to two small lines instead of
+-- truncating the volume away.
+F.header_key = function(title)
+  return screen .. '\1' .. tostring(title or '')
+end
+F.header_layout = function(title, sub, reserve, left, opts)
+  reserve = reserve or F.header_reserve()
+  left = left or F.header_left_reserve()
+  opts = opts or {}
+  local width = W - 2 * SIDE - reserve - left
+  local whole = opts.whole or opts.expanded
+  local tfont = whole and 'medium' or 'large'
+  local tlines = {}
+  wrap_into(tlines, tostring(title or ''), tfont, width)
+  if #tlines == 0 then tlines = { '' } end
+  local truncated = false
+  if not whole and #tlines > 2 then
+    truncated = true
+    tlines[2] = fit(tlines[2] .. ' ' .. table.concat(tlines, ' ', 3),
       'large', width)
-    lines[3] = nil
+    for i = #tlines, 3, -1 do tlines[i] = nil end
   end
-  return lines
+  local sub_lines = {}
+  if sub and sub ~= '' then
+    if opts.wrap_sub then
+      wrap_into(sub_lines, tostring(sub), 'small', width)
+      if #sub_lines > 2 then
+        sub_lines[2] = fit(sub_lines[2] .. ' '
+          .. table.concat(sub_lines, ' ', 3), 'small', width)
+        for i = #sub_lines, 3, -1 do sub_lines[i] = nil end
+      end
+    else
+      sub_lines = { fit(sub, 'small', width) }
+    end
+  end
+  local sub_h = #sub_lines > 0
+    and (6 + #sub_lines * line_height('small')
+      + (#sub_lines - 1) * 2 + 6) or 12
+  return {
+    title_lines = tlines, title_font = tfont,
+    sub_lines = sub_lines, truncated = truncated,
+    expanded = opts.expanded and true or false,
+    reserve = reserve, left = left, width = width,
+    bottom = 24 + #tlines * line_height(tfont) + sub_h,
+  }
+end
+-- layout options for the screen actually showing
+F.current_header_opts = function(title)
+  return {
+    whole = screen == 'desc',
+    wrap_sub = screen == 'preview',
+    expanded = UI.title_expanded
+      and UI.title_expanded_key == F.header_key(title) or nil,
+  }
+end
+F.current_header_layout = function(title, sub)
+  return F.header_layout(title, sub, F.header_reserve(),
+    F.header_left_reserve(), F.current_header_opts(title))
 end
 
 -- Dynamic header height: one title line when the title fits, two only
 -- when wrapping needs it -- no reserved second line, so the reclaimed
 -- space goes to the rows/description below.
-local function header_bottom_for(title, sub, reserve, left)
-  local n = #header_title_lines(title, reserve, left)
-  return 24 + n * line_height('large') + ((sub and sub ~= '') and 34 or 12)
+local function header_bottom_for(title, sub, reserve, left, opts)
+  return F.header_layout(title, sub, reserve, left, opts).bottom
 end
 
 -- title/subtitle for the current screen (single source for draw + layout)
@@ -3054,9 +3318,9 @@ local function current_header()
       term ~= '' and (term .. ' · ' .. #search_items .. ' series')
         or (#search_items .. ' series')
   elseif screen == 'browse' then
+    -- "+" total while the catalog is still loading in chunks
     return 'Browse series',
-      #browse_items > 0 and (#browse_items .. ' series'
-        .. (browse_done and '' or ' (loading...)')) or ''
+      (#browse_items .. (browse_done and '' or '+') .. ' series')
   elseif screen == 'series' then
     return series_title, ''  -- follow state is the star button, not a subtitle
   elseif screen == 'volume' and current_vol then
@@ -3068,10 +3332,18 @@ local function current_header()
       avail .. ' of ' .. total .. (total == 1 and ' part' or ' parts')
       .. ' readable'
   elseif screen == 'preview' and menu_part then
+    -- series + volume right under "Part N preview" (the page
+    -- count itself is in the bottom pagination)
+    local bits = {}
+    if series_title ~= '' then bits[#bits + 1] = series_title end
+    if menu_vol then
+      local vl = F.volume_label(menu_vol)
+      if vl ~= '' and vl ~= series_title then
+        bits[#bits + 1] = vl
+      end
+    end
     return part_short_label(menu_part) .. ' preview',
-      #preview_pages > 0
-        and ('page ' .. preview_page .. ' of ' .. #preview_pages .. ' (preview)')
-        or series_title
+      table.concat(bits, ' · ')
   elseif screen == 'desc' then
     return desc_title,
       #desc_pages > 1 and ('page ' .. desc_page .. ' of ' .. #desc_pages) or ''
@@ -3086,8 +3358,7 @@ end
 
 header_bottom = function()
   local title, sub = current_header()
-  return header_bottom_for(title, sub, F.header_reserve(),
-    F.header_left_reserve())
+  return F.current_header_layout(title, sub).bottom
 end
 
 -- Header action icon vertically centered with the whole title
@@ -3095,28 +3366,27 @@ end
 -- on volume/preview the subtitle made it sit visibly high.
 F.header_icon_cy = function()
   local title, sub = current_header()
-  local bottom = header_bottom_for(title, sub, F.header_reserve(),
-    F.header_left_reserve())
-  local content_bottom = bottom - ((sub and sub ~= '') and 6 or 12)
+  local L = F.current_header_layout(title, sub)
+  local content_bottom = L.bottom - (#L.sub_lines > 0 and 6 or 12)
   return math.floor((24 + content_bottom) / 2)
 end
 
 local function draw_header(gg, title, sub)
-  local reserve = F.header_reserve()
-  local left = F.header_left_reserve()
-  local lines = header_title_lines(title, reserve, left)
+  local L = F.current_header_layout(title, sub)
   local y = 24
-  for _, l in ipairs(lines) do
-    gg:text(SIDE + left, y, l, { font = font('large') })
-    y = y + line_height('large')
+  for _, l in ipairs(L.title_lines) do
+    gg:text(SIDE + L.left, y, l, { font = font(L.title_font) })
+    y = y + line_height(L.title_font)
   end
-  if sub and sub ~= '' then
-    gg:text(SIDE + left, y + 6,
-      fit(sub, 'small', W - 2 * SIDE - reserve - left),
-      { font = font('small') })
+  if #L.sub_lines > 0 then
+    y = y + 6
+    for _, l in ipairs(L.sub_lines) do
+      gg:text(SIDE + L.left, y, l, { font = font('small') })
+      y = y + line_height('small') + 2
+    end
   end
-  local bottom = header_bottom_for(title, sub, reserve, left)
-  gg:line(SIDE, bottom, W - SIDE, bottom, { line_width = C.HEAD_LW })
+  gg:line(SIDE, L.bottom, W - SIDE, L.bottom,
+    { line_width = C.HEAD_LW })
 end
 
 -- Recent day selector strip under the header: ‹ Sat Dec 19 ›, tap a
@@ -3148,12 +3418,13 @@ local function draw_recent_strip(gg)
     { line_width = C.RULE_LW })
 end
 
--- Errors/status are a popup overlay: bordered box, blank
--- background, drawn over the content (which fills the freed
--- bottom space), x to close, auto-dismiss after 20s. Busy/
--- loading text stays inline in its band above the pagination.
--- A status describing an ongoing operation (busy/pending/
--- download) is never auto-cleared.
+-- ALL bottom status text is a popup overlay: bordered box,
+-- blank background, drawn over the content (which fills the
+-- freed bottom space). Errors/notices (status) keep the x to
+-- close and auto-dismiss after 20s; busy/loading text is the
+-- same popup without an x and hides itself when the work
+-- finishes (busy clears). A status describing an ongoing
+-- operation (busy/pending/download) is never auto-cleared.
 F.status_watch = function()
   if not status or status == '' or busy or pending or epub_job
     or UI.dl_pending then
@@ -3175,35 +3446,35 @@ F.status_watch = function()
   end)
 end
 
--- inline busy/loading lines only; status goes to the popup
-local function status_lines()
-  if not busy then return {} end
-  local wrapped = {}
-  wrap_into(wrapped, busy, 'small', W - 2 * SIDE)
-  while #wrapped > 3 do table.remove(wrapped) end
-  return wrapped
-end
+-- No inline status band any more: busy/loading/status all go
+-- to the popup, so content always fills to the pagination.
 
 -- Popup geometry, shared by drawing and the x tap target.
 -- Anchored just above the pagination strip (main tabs) or the
--- bottom row (sub-screens/done/settings/login).
+-- bottom row (sub-screens/done/settings/login). Busy/loading
+-- takes the box while work runs (no x; it hides when done);
+-- otherwise status (error/notice) shows with its x.
 F.popup_layout = function()
-  if not status or status == '' or busy then return nil end
+  local text = (busy and busy ~= '') and busy or status
+  if not text or text == '' then return nil end
+  local is_busy = type(busy) == 'string' and busy ~= ''
   local main = screen == 'home' or screen == 'search'
     or screen == 'browse'
   local anchor = main and PAGE_Y or BTN_Y
-  local pad, close_w = 16, 52
+  local pad, close_w = 16, is_busy and 0 or 52
   local w = W - 2 * SIDE
   local lines = {}
-  wrap_into(lines, status, 'small', w - pad * 2 - close_w)
+  wrap_into(lines, text, 'small', w - pad * 2 - close_w)
   while #lines > 5 do table.remove(lines) end
   local lh = line_height('small') + 2
   local h = pad * 2 + #lines * lh - 2
   return {
     x = SIDE, y = anchor - 12 - h, w = w, h = h, pad = pad,
-    lines = lines, lh = lh,
-    close = { x = SIDE + w - close_w, y = anchor - 12 - h,
-      w = close_w, h = 56 },
+    lines = lines, lh = lh, busy = is_busy or nil,
+    text = text,
+    close = not is_busy and {
+      x = SIDE + w - close_w, y = anchor - 12 - h,
+      w = close_w, h = 56 } or nil,
   }
 end
 
@@ -3217,11 +3488,13 @@ F.draw_popup = function(gg)
     gg:text(P.x + P.pad, y, l, { font = font('small') })
     y = y + P.lh
   end
-  local cx = P.close.x + math.floor(P.close.w / 2)
-  local cy = P.y + 28
-  local lw = { line_width = C.ICON_LW }
-  gg:line(cx - 9, cy - 9, cx + 9, cy + 9, lw)
-  gg:line(cx + 9, cy - 9, cx - 9, cy + 9, lw)
+  if P.close then  -- busy/loading popup has no x
+    local cx = P.close.x + math.floor(P.close.w / 2)
+    local cy = P.y + 28
+    local lw = { line_width = C.ICON_LW }
+    gg:line(cx - 9, cy - 9, cx + 9, cy + 9, lw)
+    gg:line(cx + 9, cy - 9, cx - 9, cy + 9, lw)
+  end
 end
 
 -- Sub-screens (series/volume/preview/description) carry their
@@ -3243,13 +3516,10 @@ end
 -- Content fills everything above the pagination: pagination
 -- stays at its height, with the same spacing above it as below
 -- it (CONTENT_GAP, the strip's bottom margin), and rows/text
--- fill the rest. Only the inline busy band still reserves room;
--- status is a popup overlay and reserves nothing.
+-- fill the rest. Busy/status are popup overlays and reserve
+-- nothing.
 local function list_bottom()
-  local base = F.page_strip_y()
-  local n = #status_lines()
-  if n == 0 then return base - C.CONTENT_GAP end
-  return base - C.CONTENT_GAP - 16 - n * (line_height('small') + 2)
+  return F.page_strip_y() - C.CONTENT_GAP
 end
 
 -- description shown at the top of the series / volume screens: up to 5
@@ -3326,6 +3596,8 @@ local function open_desc()
   if not d then return end
   desc_title = screen == 'volume' and current_vol.title or series_title
   desc_back = screen
+  UI.title_expanded, UI.title_expanded_key = nil, nil
+  screen = 'desc'  -- desc header height governs the page fill
   local lh = line_height('medium') + 6
   local per = math.max(4, math.floor(
     (BTN_Y - C.CONTENT_GAP - header_bottom() - 22) / lh))
@@ -3344,7 +3616,6 @@ local function open_desc()
   end
   if #desc_pages == 0 then desc_pages = { {} } end
   desc_page = 1
-  screen = 'desc'
 end
 
 -- row labels lead with what distinguishes the row. Part titles from the API
@@ -3433,20 +3704,17 @@ F.draw_done = function(gg)
     { font = font('medium') })
 end
 
--- Settings body: facts wrapped within the margins (the middle
--- fact used to clip at the right edge), generous spacing, Log
--- out above the navigation bar, and an About footer under Log
--- out / above the nav. One layout function feeds both drawing
--- and tap hit-testing.
+-- Settings body: the bookshelf line, the download-folder
+-- radio choice, centered Log out above the navigation bar,
+-- and an About footer under Log out / above the nav. One
+-- layout function feeds both drawing and tap hit-testing.
 local function settings_layout()
   local width = W - 2 * SIDE
   local lh = line_height('small')
   local folder = F.valid_folder(UI.folder) and UI.folder
     or 'Downloads'
   local facts = {
-    'EPUBs save to the ' .. folder .. ' folder.',
-    'Open them from your Bookshelf in the regular reader.',
-    'Logging out removes the login token.',
+    'Open downloaded books from the Xteink Bookshelf.',
   }
   local lines = {}
   local y = header_bottom() + 40
@@ -3458,23 +3726,28 @@ local function settings_layout()
       lines[#lines + 1] = { text = l, x = SIDE, y = y }
       y = y + lh + 8
     end
-    y = y + 20  -- space between facts
+    y = y + 20
   end
-  -- download-folder choice: Downloads / Documents / Public
-  -- (Books confirmed unwritable on-device, never offered).
-  -- Selected folder gets the thick border + filled dot.
+  y = y + 28  -- clear space after the text, before the controls
+  -- download-folder choice: radio rows (circle + label, filled
+  -- dot on the selected one), Downloads / Documents / Public
+  -- (Books confirmed unwritable on-device, never offered),
+  -- persisted, default Downloads.
   lines[#lines + 1] = { text = 'Save EPUBs to:', x = SIDE, y = y }
-  y = y + lh + 14
+  y = y + lh + 20
   local folder_buttons = {}
-  local bw = math.floor((width - 24) / 3)
-  for i, name in ipairs(C.FOLDERS) do
+  for _, name in ipairs(C.FOLDERS) do
     folder_buttons[#folder_buttons + 1] = {
       name = name, selected = name == folder,
-      x = SIDE + (i - 1) * (bw + 12), y = y, w = bw, h = 64,
+      x = SIDE, y = y, w = width, h = 56,
+      cx = SIDE + 18, cy = y + 28, r = 12,
+      label_x = SIDE + 48,
     }
+    y = y + 56 + 10
   end
-  y = y + 64
-  local logout = token and { x = SIDE, y = y + 28, w = 220, h = 64 }
+  y = y - 10
+  local logout = token and {
+      x = math.floor((W - 220) / 2), y = y + 32, w = 220, h = 64 }
     or nil
   -- About footer, anchored above the nav bar
   local footer_texts = {
@@ -3506,18 +3779,15 @@ local function draw_settings(gg)
     gg:text(l.x, l.y, l.text, { font = font('small') })
   end
   for _, b in ipairs(L.folder_buttons) do
-    gg:rect(b.x, b.y, b.w, b.h,
+    -- radio: circle outline, filled dot when selected, label
+    gg:circle(b.cx, b.cy, b.r,
       { line_width = b.selected and C.HEAD_LW or C.RULE_LW })
-    local fname = measure('medium', b.name) > b.w - 16
-      and 'small' or 'medium'
-    local tw = measure(fname, b.name)
-    gg:text(b.x + math.floor((b.w - tw) / 2),
-      b.y + math.floor((b.h - line_height(fname)) / 2) - 6,
-      b.name, { font = font(fname) })
     if b.selected then
-      gg:circle(b.x + math.floor(b.w / 2), b.y + b.h - 14, 4,
-        { fill = true })
+      gg:circle(b.cx, b.cy, 5, { fill = true })
     end
+    gg:text(b.label_x,
+      b.cy - math.floor(line_height('medium') / 2),
+      b.name, { font = font('medium') })
   end
   if L.logout then
     local b = L.logout
@@ -3814,12 +4084,12 @@ end
 -- Rail: base letters every three (A D G J M P S V Y) plus Z,
 -- ONE dot between labeled letters (not one per skipped letter),
 -- and the letters adjacent to the current one expand into view
--- (at D, C and E show instead of dots). `current` is the drag
--- selection while a finger is on the rail, else the tapped
+-- (at D, C and E show instead of dots). `current` is the tapped
 -- target while its jump loads, else the section at the top of
 -- the page, else A (Browse starts there, so A is bold on load).
 -- The current letter is always labeled and bold. Every letter
--- keeps its slot for tap/drag mapping (rail_letter_at).
+-- keeps its slot for tap mapping (rail_letter_at). Tap only:
+-- rail drag was removed in v0.4.4 (it broke the app).
 F.rail_geometry = function()
   local top, bottom = list_top(), list_bottom()
   local pad = C.RAIL_PAD
@@ -3833,7 +4103,6 @@ F.rail_letter_at = function(y)
   return string.char(string.byte('A') + i - 1)
 end
 F.rail_current = function()
-  if UI.rail_drag then return UI.rail_drag end
   if UI.rail_target then return UI.rail_target end
   if #browse_items > 0 then
     local starts = F.page_starts(browse_items, 'browse_list')
@@ -4278,19 +4547,10 @@ function on_draw(c, gg)
       draw_settings(gg)
     end
     F.status_watch()
-    local wrapped = status_lines()
-    if #wrapped > 0 then
-      local y = list_bottom() + 4
-      gg:line(SIDE, y - 6, W - SIDE, y - 6, { line_width = C.RULE_LW })
-      for _, l in ipairs(wrapped) do
-        gg:text(SIDE, y, l, { font = font('small') })
-        y = y + line_height('small') + 2
-      end
-    end
     draw_page_indicator(gg)
     build_buttons()
     draw_buttons(gg)
-    F.draw_popup(gg)  -- error popup overlays everything
+    F.draw_popup(gg)  -- status/busy popup overlays everything
   end)
   if not ok then
     -- draw failure (e.g. not enough memory): shed every cache
@@ -4372,6 +4632,10 @@ F.sub_back = function()
       do_search(UI.search_term)
     else screen = series_back end
     F.gc()
+  end
+  if screen == 'series' and series_id_current then
+    -- counts interrupted by a volume/preview visit resume here
+    F.count_availability(UI.gen, series_id_current)
   end
   return true
 end
@@ -4488,7 +4752,7 @@ end
 local function tap(x, y)
   -- popup x closes it, even mid-download (fat target)
   local P = F.popup_layout()
-  if P and x >= P.close.x and x < P.close.x + P.close.w
+  if P and P.close and x >= P.close.x and x < P.close.x + P.close.w
       and y >= P.close.y and y < P.close.y + P.close.h then
     status = nil
     UI.status_seen = nil
@@ -4543,6 +4807,27 @@ local function tap(x, y)
     if screen == 'done' then screen = UI.done_back or 'volume'
     else F.sub_back() end
     return
+  end
+  -- Top title bar only: tapping a truncated title expands the
+  -- whole title (smaller font); tapping it again collapses.
+  -- The back-arrow zone (handled above) and the star/download
+  -- zone (right) never toggle; list rows are unchanged.
+  if y < header_bottom() + 6 then
+    local htitle, hsub = current_header()
+    local HL = F.current_header_layout(htitle, hsub)
+    local left_edge = F.has_header_back() and C.HEAD_BACK_W or SIDE
+    local right_edge = F.header_action() and (W - 92) or (W - SIDE)
+    if (HL.truncated or HL.expanded)
+      and x >= left_edge and x < right_edge then
+      if HL.expanded then
+        UI.title_expanded, UI.title_expanded_key = nil, nil
+      else
+        UI.title_expanded = true
+        UI.title_expanded_key = F.header_key(htitle)
+      end
+      if F.invalidate_layout then F.invalidate_layout() end
+      return
+    end
   end
   if screen == 'done' then
     local b = F.done_layout().exit
@@ -4708,43 +4993,10 @@ local function go_back()
   return true
 end
 
--- Rail touch-drag: finger down on the rail starts a selection,
--- moving highlights the letter under the finger (redraw only
--- when the letter changes -- the e-ink throttle), lifting jumps
--- to it. A plain tap is down+up on the same letter. Pointer
--- events carry phase = down / move / up (API 2.9+).
-F.rail_zone = function(x, y)
-  return screen == 'browse' and x >= W - 52
-    and y >= list_top() and y < list_bottom()
-end
-F.rail_drag_event = function(ev)
-  local x, y = ev.x or 0, ev.y or 0
-  if ev.phase == 'down' then
-    if F.rail_zone(x, y) and not epub_job and not UI.dl_pending then
-      UI.rail_drag = F.rail_letter_at(y)
-      refresh()
-      return true
-    end
-  elseif ev.phase == 'move' then
-    if UI.rail_drag then
-      local letter = F.rail_letter_at(y)
-      if letter ~= UI.rail_drag then
-        UI.rail_drag = letter
-        refresh()
-      end
-      return true
-    end
-  elseif ev.phase == 'up' then
-    if UI.rail_drag then
-      local letter = F.rail_letter_at(y)
-      UI.rail_drag = nil
-      status = nil
-      F.rail_tap(letter)
-      return true
-    end
-  end
-  return false
-end
+-- Rail is tap-only (v0.4.4): touch-drag on the rail broke the
+-- app and was too slow, so there is no move-event handling
+-- at all -- a tap on the rail jumps (see tap), and paging
+-- swipes work exactly as elsewhere.
 
 function on_input(c, ev)
   UI.flash = nil  -- pressed feedback ends at the next input
@@ -4752,9 +5004,6 @@ function on_input(c, ev)
   local ok, e = pcall(function()
     if type(ev) ~= 'table' then return end
     if ev.type == 'pointer' then
-      if F.rail_drag_event(ev) then
-        -- rail drag consumed it (incl. the lift; no tap/swipe)
-      else
       local g = ev.gesture
       -- e-reader paging: swipe left = next page, right = previous.
       -- Vertical swipes deliberately do nothing.
@@ -4766,7 +5015,6 @@ function on_input(c, ev)
         -- no-op: pages turn left/right, not up/down
       elseif ev.phase == 'up' then
         tap(ev.x or 0, ev.y or 0)
-      end
       end
     elseif ev.type == 'key' then
       if ev.phase ~= 'up' and ev.phase ~= nil then return end
