@@ -84,6 +84,15 @@
 -- Error/status text stays ~15s. Completion text is spaced lines
 -- with a padded Go to series button; Settings facts wrap within
 -- the margins with more spacing and a maker blurb.
+-- v0.4.8: Newest rail has as many spots as the A-Z rail (26:
+-- + / 24 dots / -); Browse pagination is current/total-known
+-- with a + while more may exist, the total growing as windows
+-- load; only error popups stay 20s, confirmations/notices
+-- dismiss after 5s; Followed latest-update sub-lines survive
+-- the silent cache refresh (seeded from the Followed cache and
+-- the Recent today/yesterday cache, never blanked by a failed
+-- or empty events window; events fetch in 2-day windows so a
+-- 100-event reply cap cannot drop the newest releases).
 -- v0.4.7: Browse holds ONE 10-page window at a time (the whole
 -- catalog in memory crashed paging deep): the next window is
 -- fetched when requested or prefetched on reaching the last
@@ -172,7 +181,7 @@ local BTN_Y = H - BTN_H - 8   -- nav bar is the bottom-most element
 -- C/UI/F group constants, v0.3.7 state and helpers: the main chunk is
 -- near Lua's 200-local limit, so new names live in these tables.
 local C = {
-  VERSION = '0.4.7',  -- single source; manifest.json must match
+  VERSION = '0.4.8',  -- single source; manifest.json must match
   AVAIL_TTL = 4 * 3600,  -- availability count cache lifetime (sec)
   POPUP_PAD = 24,     -- roomier popup padding (was 16)
   DESC_LINES = 5,     -- fixed description reserve, in small lines
@@ -202,6 +211,7 @@ local C = {
   BACK_W = 88,        -- bottom back zone (done / settings-login only)
   RAIL_PAD = 20,      -- Browse rail: breathing room at top and bottom
   STATUS_MS = 20000,  -- error popup auto-dismisses after 20s
+  NOTICE_MS = 5000,   -- confirmations/notices dismiss after 5s
   CONTENT_GAP = 8,    -- content-to-pagination gap = gap below it
   FLASH_MS = 1000,    -- pressed-state highlight clears after ~1s
 }
@@ -1278,6 +1288,7 @@ F.follows_cache_write = function(rows)
       F.cache_field(r.legacy_id, 128), F.cache_field(r.title),
       F.cache_field(r.sub, 200), F.cache_field(r.author_sub, 200),
       F.cache_field(r.update_sub, 200), r.read and '1' or '0',
+      F.cache_field(r.update_part_id, 128),
     }, '\t')
   end
   UI.follows_cache_epoch = now_sec()
@@ -1299,9 +1310,14 @@ F.follows_cache_read = function()
       end
       epoch = tonumber(ep)
     elseif #rows < C.HOME_CACHE_MAX then
-      local id, slug, legacy, title, sub, author, upd, read =
+      local id, slug, legacy, title, sub, author, upd, read, upid =
         line:match('^([^\t]+)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t'
-          .. '([^\t]*)\t([^\t]*)\t([^\t]*)\t([01])$')
+          .. '([^\t]*)\t([^\t]*)\t([^\t]*)\t([01])\t([^\t]*)$')
+      if not id then  -- pre-v0.4.8 line: no update part id
+        id, slug, legacy, title, sub, author, upd, read =
+          line:match('^([^\t]+)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t'
+            .. '([^\t]*)\t([^\t]*)\t([^\t]*)\t([01])$')
+      end
       if id then
         rows[#rows + 1] = {
           id = id, slug = slug ~= '' and slug or nil,
@@ -1309,6 +1325,7 @@ F.follows_cache_read = function()
           title = title, sub = sub,
           author_sub = author ~= '' and author or nil,
           update_sub = upd ~= '' and upd or nil,
+          update_part_id = upid ~= '' and upid or nil,
           following = true, read = read == '1' or nil }
       end
     end
@@ -1346,6 +1363,72 @@ F.follows_cache_remove = function(series_id, slug)
     end
   end
   if #kept ~= #rows then F.follows_cache_write(kept) end
+end
+
+-- Seed latest-update sub-lines onto followed rows from the
+-- Followed cache and the Recent today/yesterday cache. The
+-- silent refresh must never blank a known update: a failed or
+-- empty events window used to overwrite the cached sub-lines
+-- with author/blank and then cache THAT (on-device: Followed
+-- rows with no sub-line at all, even for yesterday's release).
+-- A seeded update hides only when positively caught up (read
+-- flag, or its part already downloaded in-app).
+F.seed_follow_updates = function(rows, cached)
+  if not rows or #rows == 0 then return rows end
+  local by_key, recent_by_key = {}, {}
+  for _, r in ipairs(cached or {}) do
+    for _, k in ipairs(F.row_keys(r)) do by_key[k] = r end
+  end
+  local today, yesterday = F.recent_cache_dates()
+  for _, day in ipairs({ { today, 'today' },
+      { yesterday, 'yesterday' } }) do
+    local rrows = F.recent_cache_read(day[1])
+    for _, r in ipairs(rrows or {}) do
+      if r.sub and r.sub ~= '' then
+        local upd = r.sub:find(' · ', 1, true) and r.sub
+          or (r.sub .. ' · ' .. day[2])
+        for _, k in ipairs(F.row_keys(r)) do
+          if not recent_by_key[k] then
+            recent_by_key[k] = upd  -- today wins over yesterday
+          end
+        end
+      end
+    end
+  end
+  F.ensure_download_history()
+  for _, r in ipairs(rows) do
+    local c = nil
+    for _, k in ipairs(F.row_keys(r)) do
+      if by_key[k] then c = by_key[k]; break end
+    end
+    if c then
+      if not r.author_sub and c.author_sub then
+        r.author_sub = c.author_sub
+      end
+      if not r.update_sub and c.update_sub then
+        r.update_sub = c.update_sub
+        r.update_part_id = c.update_part_id
+      end
+      if (not r.sub or r.sub == '') and c.sub and c.sub ~= '' then
+        r.sub = c.sub
+      end
+    end
+    local caught_up = r.read or (r.update_part_id
+      and UI.downloaded_parts[tostring(r.update_part_id)])
+    if caught_up then
+      if c and r.sub == c.update_sub then r.sub = '' end
+      r.update_sub, r.update_part_id = nil, nil
+    elseif not r.update_sub then
+      for _, k in ipairs(F.row_keys(r)) do
+        if recent_by_key[k] then
+          r.update_sub = recent_by_key[k]
+          break
+        end
+      end
+    end
+    r.sub = r.update_sub or r.author_sub or r.sub or ''
+  end
+  return rows
 end
 
 -- Recent cache: one line per row, date first; only UTC today
@@ -1650,6 +1733,7 @@ local function load_follows()
   -- nothing shifts under a tap). No cache -> skeleton as before.
   local cached = F.follows_cache_apply()
   if cached then
+    F.seed_follow_updates(cached, cached)
     home_items, home_page = cached, 1
     UI.loading = nil
     status = #cached == 0
@@ -1683,10 +1767,12 @@ local function load_follows()
       refresh()
       F.gc()
     end
+    F.seed_follow_updates(rows, cached)
     if #rows == 0 then finish(); return end
     local now = now_sec()
-    -- two half-windows so neither reply truncates at the ~128 KB cap
-    local collected, windows_left = {}, 2
+    -- 2-day windows: a 4-day window can hit the events limit /
+    -- ~128 KB cap and drop the newest releases from the tail
+    local collected, windows_left = {}, 4
     local function events_done()
       local latest = {}
       for _, ev in ipairs(collected) do
@@ -1707,21 +1793,26 @@ local function load_follows()
           local caught_up = ev.read or r.read
             or (ev.part_id and UI.downloaded_parts[tostring(ev.part_id)])
           if caught_up then
-            r.update_sub = nil
+            r.update_sub, r.update_part_id = nil, nil
           else
             local when = ev.launch_t > 0
               and date_label(iso_date(ev.launch_t)) or ''
             r.update_sub = ev.what
               .. (when ~= '' and (' · ' .. when) or '')
+            r.update_part_id = ev.part_id
           end
         end
-        r.sub = r.update_sub or r.author_sub or r.sub
+        -- no event matched (window failed/empty/older than the
+        -- fetch): keep the seeded cached update, never blank it
+        r.sub = r.update_sub or r.author_sub or r.sub or ''
       end
       finish()
     end
     local function fetch_window(i)
-      local wins = { { now - 7 * 86400, now - 3 * 86400 },
-                     { now - 3 * 86400, now + 86400 } }
+      local wins = { { now - 7 * 86400, now - 5 * 86400 },
+                     { now - 5 * 86400, now - 3 * 86400 },
+                     { now - 3 * 86400, now - 86400 },
+                     { now - 86400, now + 86400 } }
       if i > #wins then events_done(); return end
       api_get(F.events_path(wins[i][1], wins[i][2]),
         not cached and 'Loading latest updates...' or nil,
@@ -1986,6 +2077,27 @@ F.browse_local_page = function()
 end
 F.browse_last_loaded_page = function()
   return (UI.browse_base_page or 1) + F.browse_local_count() - 1
+end
+
+-- Total pages KNOWN so far (loaded window + recorded/prefetched
+-- windows), and whether that total is exact (catalog end seen).
+-- Pagination shows current/total-known with a + while more may
+-- exist; the total grows as windows load.
+F.browse_known_total = function()
+  if UI.browse_total_pages then
+    return UI.browse_total_pages, true
+  end
+  local known = F.browse_last_loaded_page()
+  for _, w in ipairs(UI.browse_windows or {}) do
+    known = math.max(known, (w.base_page or 1) + (w.pages or 1) - 1)
+  end
+  local nxt = UI.browse_next_window
+  if nxt then
+    known = math.max(known,
+      (nxt.base_page or 1) + (nxt.pages or 1) - 1)
+  end
+  if browse_done then return F.browse_last_loaded_page(), true end
+  return known, false
 end
 
 -- Record a window descriptor {start_skip, base_page, pages} so
@@ -2322,7 +2434,7 @@ F.browse_jump = function(letter)
 end
 
 -- Newest rail fraction jump: 0 = start (+), 1 = end (-), dots
--- at quarter/half/three-quarter. Total pages are learned by
+-- at 1/25 steps between. Total pages are learned by
 -- scanning to the end once (descriptors recorded); after that
 -- the target window is fetched directly.
 F.browse_fraction = function(frac)
@@ -4401,10 +4513,29 @@ end
 -- ALL status text is a centered popup overlay: bordered box,
 -- blank background, drawn over the content (which fills the
 -- freed bottom space). Errors/notices (status) keep the x to
--- close and auto-dismiss after 20s; busy/loading text is the
+-- close and auto-dismiss (errors 20s, notices 5s); busy text is the
 -- same popup without an x and hides itself when the work
 -- finishes (busy clears). A status describing an ongoing
 -- operation (busy/pending/download) is never auto-cleared.
+-- Only errors stay 20s; confirmations/notices (Following this
+-- series., Logged in., empty states, still-loading...) dismiss
+-- after 5s.
+F.status_is_error = function(text)
+  local t = tostring(text or ''):lower()
+  for _, pat in ipairs({ 'failed', 'error', 'not available',
+      'no token', 'may not be writable', 'nothing was saved',
+      'login expired', 'cloudflare blocked', 'could not',
+      'unexpected reply', 'network was occupied',
+      'no series id', 'no volume id', 'nothing to download',
+      'preview unavailable' }) do
+    if t:find(pat, 1, true) then return true end
+  end
+  return false
+end
+F.status_ms = function(text)
+  return F.status_is_error(text) and C.STATUS_MS or C.NOTICE_MS
+end
+
 F.status_watch = function()
   if not status or status == '' or busy or pending or epub_job
     or UI.dl_pending then
@@ -4415,7 +4546,7 @@ F.status_watch = function()
   UI.status_seen = status
   local seen = status
   pcall(function()
-    ctx:after(C.STATUS_MS, function()
+    ctx:after(F.status_ms(seen), function()
       if status == seen and not busy and not pending and not epub_job
         and not UI.dl_pending then
         status = nil
@@ -5104,8 +5235,8 @@ end
 -- Rail: A-Z mode shows base letters every three (A D G J M P S
 -- V Y) plus Z, ONE dot between labeled letters, adjacent
 -- letters expanded, current bold (A on load). Newest mode shows
--- + at the top, - at the bottom, dots between (quarter / half
--- / three-quarter catalog jumps). Tap only (drag removed
+-- + at the top, - at the bottom, and 24 dots between (26 spots,
+-- same as A-Z; fraction catalog jumps). Tap only (drag removed
 -- v0.4.4); every slot keeps its tap mapping.
 F.rail_geometry = function(n)
   local top, bottom = list_top(), list_bottom()
@@ -5120,10 +5251,11 @@ F.rail_letter_at = function(y)
   return string.char(string.byte('A') + i - 1)
 end
 F.rail_fraction_at = function(y)
-  local top, slot = F.rail_geometry(5)
-  local i = math.max(1, math.min(5,
+  -- as many spots as the A-Z rail: 26 (+ / 24 dots / -)
+  local top, slot = F.rail_geometry(26)
+  local i = math.max(1, math.min(26,
     math.floor((y - top) / slot) + 1))
-  return (i - 1) / 4
+  return (i - 1) / 25
 end
 F.rail_current = function()
   if UI.rail_target then return UI.rail_target end
@@ -5139,7 +5271,7 @@ F.rail_current_frac = function()
   if UI.rail_target_frac ~= nil then return UI.rail_target_frac end
   if UI.browse_total_pages and UI.browse_total_pages > 1 then
     local f = (browse_page - 1) / (UI.browse_total_pages - 1)
-    return math.floor(f * 4 + 0.5) / 4
+    return math.floor(f * 25 + 0.5) / 25
   end
   if browse_page <= 1 then return 0 end
   if browse_done
@@ -5151,13 +5283,15 @@ end
 F.rail_entries = function()
   local entries = {}
   if UI.browse_sort == 'NEWEST' then
-    local top, slot = F.rail_geometry(5)
+    -- 26 spots like A-Z: + at the top, - at the bottom,
+    -- 24 dots evenly spaced between
+    local top, slot = F.rail_geometry(26)
     local cur = F.rail_current_frac()
-    local labels = { '+', '.', '.', '.', '-' }
-    for i = 1, 5 do
-      local frac = (i - 1) / 4
+    for i = 1, 26 do
+      local frac = (i - 1) / 25
       entries[i] = {
-        frac = frac, label = labels[i],
+        frac = frac,
+        label = i == 1 and '+' or i == 26 and '-' or '.',
         cx = W - SIDE - 18,
         cy = top + math.floor(slot * (i - 0.5)),
         slot_h = slot, current = cur == frac,
@@ -5430,10 +5564,16 @@ F.page_layout = function()
   if count <= 1 and not F.is_sub() and screen ~= 'browse' then
     return nil
   end
-  -- Browse: current page only, no total (one window is loaded;
-  -- the rail is the position cue). Elsewhere n/m as before.
-  local label = screen == 'browse' and tostring(page)
-    or (page .. '/' .. count)
+  -- Browse: current/total-known, + while more may exist (the
+  -- total grows as windows load; plain once the end is known).
+  -- Elsewhere n/m as before.
+  local label
+  if screen == 'browse' then
+    local known, exact = F.browse_known_total()
+    label = page .. '/' .. known .. (exact and '' or '+')
+  else
+    label = page .. '/' .. count
+  end
   local label_w = measure('medium', label)
   local center_x = W / 2
   local label_x = math.floor(center_x - label_w / 2)

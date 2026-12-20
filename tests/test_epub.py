@@ -116,6 +116,9 @@ __TEST = { crc32=crc32, safe_filename=safe_filename, clean_part_xhtml=clean_part
   desc_reserved=F.desc_reserved, desc_rule_y=desc_rule_y,
   draw_desc_block=draw_desc_block,
   follows_cache_read=F.follows_cache_read,
+  seed_follow_updates=F.seed_follow_updates,
+  status_ms=F.status_ms, status_is_error=F.status_is_error,
+  browse_known_total=F.browse_known_total,
   follows_cache_write=F.follows_cache_write,
   follows_cache_apply=F.follows_cache_apply,
   recent_cache_read=F.recent_cache_read,
@@ -1322,7 +1325,9 @@ assert len(list(bitems.values())) == 70 and bdone is True
 gg, rec = mock_gg(); G.on_draw(None, gg)
 texts = [t for (x, y, t) in rec['texts']]
 assert 'Sort: A-Z' in texts, texts[:4]
-assert T.page_layout().label == '1', T.page_layout().label
+_known, _exact = T.browse_known_total()
+assert _exact is True
+assert T.page_layout().label == '1/%d' % _known, T.page_layout().label
 # rail: every other letter down the right edge, dots between
 rail = [t for (x, y, t) in rec['texts'] if x > 420 and len(t) == 1]
 # current section A is bold = double-struck, so it draws twice
@@ -1493,8 +1498,10 @@ def ev_range_url(a, b):
             + quote(a + 'T00:00:00.000Z', safe='')
             + '&end_date=' + quote(b + 'T00:00:00.000Z', safe='')
             + '&format=json')
-R[ev_range_url('2025-12-13', '2025-12-17')] = resp(ev_json([]))
-R[ev_range_url('2025-12-17', '2025-12-21')] = resp(ev_json([
+for _a, _b in [('2025-12-13','2025-12-15'), ('2025-12-15','2025-12-17'),
+               ('2025-12-17','2025-12-19')]:
+    R[ev_range_url(_a, _b)] = resp(ev_json([]))
+R[ev_range_url('2025-12-19', '2025-12-21')] = resp(ev_json([
     {'details': 'Prepub Publishing', 'launch': '2025-12-19T15:00:00Z',
      'name': 'Alpha: Volume 3 Part 5',
      'serie': {'id': 'SER-A', 'title': 'Alpha', 'type': 'NOVEL'},
@@ -1716,8 +1723,10 @@ R['https://labs.j-novel.club/app/v2/series?limit=100&skip=0&format=json'] = \
          'title': 'Alpha Tale', 'type': 'NOVEL',
          'creators': [{'name': 'Author A', 'role': 'AUTHOR'}]}],
         'pagination': {'lastPage': True}}))
-R[ev_range_url('2025-12-13', '2025-12-17')] = resp(ev_json([]))
-R[ev_range_url('2025-12-17', '2025-12-21')] = resp(ev_json([
+for _a, _b in [('2025-12-13','2025-12-15'), ('2025-12-15','2025-12-17'),
+               ('2025-12-17','2025-12-19')]:
+    R[ev_range_url(_a, _b)] = resp(ev_json([]))
+R[ev_range_url('2025-12-19', '2025-12-21')] = resp(ev_json([
     {'details': 'Prepub Publishing', 'launch': '2025-12-19T15:00:00Z',
      'name': 'Alpha Tale: Volume 4 Part 2',
      'serie': {'id': 'legacy123', 'title': 'Alpha Tale', 'type': 'NOVEL'},
@@ -2902,15 +2911,15 @@ T.set_state(lua.table(screen='settings', status='', token='<redacted>'))
 L = T.settings_layout()
 footer = list(L.footer.values())
 assert [l.text for l in footer] == [
-    'Version 0.4.7', 'Developed by jpazer',
+    'Version 0.4.8', 'Developed by jpazer',
     'Built in conjunction with Muse (Meta AI)'], \
     [l.text for l in footer]
-assert T.C.VERSION == '0.4.7'
+assert T.C.VERSION == '0.4.8'
 assert footer[0].y > L.logout.y + L.logout.h
 assert footer[-1].y + 22 <= 716  # above nav
 gg, rec = mock_gg(); G.on_draw(None, gg)
 texts = [t for (x, y, t) in rec['texts']]
-for t in ('Version 0.4.7', 'Developed by jpazer',
+for t in ('Version 0.4.8', 'Developed by jpazer',
           'Built in conjunction with Muse (Meta AI)'):
     assert t in texts, texts
 assert not any('pair-programming' in t for t in texts)
@@ -3007,8 +3016,8 @@ print("folder choice set OK")
 # ================= v0.4.4 =================
 lua.execute("ctx.after = nil; DEFER = false; REFUSE_WRITES = {}")
 T.UI.title_expanded = None; T.UI.title_expanded_key = None
-assert T.C.VERSION == '0.4.7'
-assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.7'
+assert T.C.VERSION == '0.4.8'
+assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.8'
 
 # --- 1. availability bug: series reply has volumes+totalParts but
 # NO parts (aggregate failed -> /volumes fallback). Counts are
@@ -3218,12 +3227,12 @@ assert 'folder=Public' in (G.STORAGE['config.txt'] or '')
 T.set_state(lua.table(folder='Downloads', status=''))
 footer = list(T.settings_layout().footer.values())
 assert [l.text for l in footer] == [
-    'Version 0.4.7', 'Developed by jpazer',
+    'Version 0.4.8', 'Developed by jpazer',
     'Built in conjunction with Muse (Meta AI)']
 print("settings radios/bookshelf/centered logout OK")
 
 # --- 8. Browse window: 10 pages at a time, no whole catalog,
-# pagination is the current page only (v0.4.7 crash fix)
+# pagination current/total-known (v0.4.8; window crash fix v0.4.7)
 def browse_chunk(letter, n, last):
     return resp(json.dumps({
         'series': [{'id': '%s-%03d' % (letter, i), 'type': 'NOVEL',
@@ -3253,7 +3262,7 @@ n_items = len(list(items.values()))
 assert T.browse_local_count() == 10, T.browse_local_count()
 assert n_items < 100, n_items  # trimmed to 10 pages, not catalog
 assert not bdone and bpage == 1
-assert T.page_layout().label == '1'  # current page only
+assert T.page_layout().label == '1/10+'  # total-known, more may exist
 assert T.rail_current() == 'A'
 reqs = [u for u in G.REQUESTS.values() if 'skip=' in u]
 assert not any('skip=100' in u for u in reqs), reqs  # C not fetched
@@ -3269,8 +3278,8 @@ print("no rail drag code OK")
 # ================= v0.4.5 =================
 lua.execute("ctx.after = nil; DEFER = false; REFUSE_WRITES = {}")
 T.UI.title_expanded = None; T.UI.title_expanded_key = None
-assert T.C.VERSION == '0.4.7'
-assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.7'
+assert T.C.VERSION == '0.4.8'
+assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.8'
 
 # --- 1. popup centered on screen (busy + error), x still closes
 T.set_state(lua.table(screen='home', status='', home_mode='follows',
@@ -3631,8 +3640,8 @@ assert 'Ring Series' in body_texts, body_texts
 print("completion series in body OK:", done.splitlines()[:2])
 
 # ================= v0.4.7 =================
-assert T.C.VERSION == '0.4.7'
-assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.7'
+assert T.C.VERSION == '0.4.8'
+assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.8'
 lua.execute("ctx.after = nil; DEFER = false")
 
 # --- 1. popup padding roomier
@@ -3783,8 +3792,9 @@ R['https://labs.j-novel.club/app/v2/series?limit=100&skip=0&format=json'] = \
          'type': 'NOVEL',
          'creators': [{'name': 'Author F', 'role': 'AUTHOR'}]}
         for i in range(1, 31)], 'pagination': {'lastPage': True}}))
-R[ev_range_url('2025-12-13', '2025-12-17')] = resp(ev_json([]))
-R[ev_range_url('2025-12-17', '2025-12-21')] = resp(ev_json([]))
+for _a, _b in [('2025-12-13','2025-12-15'), ('2025-12-15','2025-12-17'),
+               ('2025-12-17','2025-12-19'), ('2025-12-19','2025-12-21')]:
+    R[ev_range_url(_a, _b)] = resp(ev_json([]))
 lua.execute("DEFER = true; DEFERRED = {}")
 T.set_state(lua.table(screen='home', status='', home_mode='follows',
                       followed_state='unknown'))
@@ -3868,8 +3878,8 @@ assert T.get_screen() == 'login'
 print("logout clears account caches OK")
 
 # ================= v0.4.7 =================
-assert T.C.VERSION == '0.4.7'
-assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.7'
+assert T.C.VERSION == '0.4.8'
+assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.8'
 lua.execute("ctx.after = nil; DEFER = false")
 
 # --- 1. Recent sub-lines keep arc/part prefix
@@ -3919,7 +3929,7 @@ assert list(items.values())[0].title.startswith('A title')
 assert T.UI.browse_next_window is None  # no prefetch yet
 T.page_jump(1)  # last loaded page: prefetches the next window
 assert T.get_browse()[1] == 10
-assert T.page_layout().label == '10'  # current page only
+assert T.page_layout().label == '10/20+'  # prefetch grew total-known
 assert T.UI.browse_next_window is not None
 T.browse_next()  # swaps the prefetched window in
 items, bpage, bdone = T.get_browse()
@@ -3951,11 +3961,12 @@ assert 'browse_sort=NEWEST' in (G.STORAGE['config.txt'] or '')
 assert T.current_header()[1] == 'Sort: Newest'
 assert T.get_browse()[1] == 1  # reloaded from the start
 entries = list(T.rail_entries().values())
-assert [e.label for e in entries] == ['+', '.', '.', '.', '-']
-assert [e.frac for e in entries] == [0, 0.25, 0.5, 0.75, 1]
+assert len(entries) == 26  # as many spots as the A-Z rail
+assert [e.label for e in entries] == ['+'] + ['.'] * 24 + ['-']
+assert [e.frac for e in entries] == [i / 25 for i in range(26)]
 assert entries[0].current is True  # + bold at the start
 assert list(T.rail_dots().values()) == []
-assert T.rail_fraction_at(entries[2].cy) == 0.5
+assert T.rail_fraction_at(entries[13].cy) == 13 / 25
 # half jump learns total pages by scanning, lands mid-catalog
 assert T.browse_fraction(0.5) is True
 assert T.UI.browse_total_pages == 28
@@ -3999,5 +4010,158 @@ assert len(list_skel) >= 10 and all(
     o.line_width == 1 for o in list_skel), len(list_skel)
 T.set_state(lua.table(loading=False, status=''))
 print("skeleton grey OK:", T.C.SKELETON_COLOR)
+
+
+# ================= v0.4.8 =================
+assert T.C.VERSION == '0.4.8'
+assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.8'
+lua.execute("ctx.after = nil; DEFER = false")
+
+# --- 1. Newest rail: 26 spots, evenly spaced fractions
+T.set_state(lua.table(screen='browse', status='', browse_sort='NEWEST',
+                      browse_page=14, browse_base_page=11))
+T.UI.browse_total_pages = 28
+entries = list(T.rail_entries().values())
+assert len(entries) == 26
+assert [e.label for e in entries] == ['+'] + ['.'] * 24 + ['-']
+assert [e.frac for e in entries] == [i / 25 for i in range(26)]
+cys = [e.cy for e in entries]
+assert all(b > a for a, b in zip(cys, cys[1:]))
+gaps = [b - a for a, b in zip(cys, cys[1:])]
+assert max(gaps) - min(gaps) <= 1, gaps  # evenly spaced
+assert entries[12].current is True  # page 14/28 -> nearest 12/25
+assert T.rail_fraction_at(entries[0].cy) == 0
+assert T.rail_fraction_at(entries[25].cy) == 1
+T.UI.browse_total_pages = None
+print("newest rail 26 spots OK")
+
+# --- 2. Browse pagination current/total-known with +
+T.free_browse()
+T.set_state(lua.table(screen='browse', status='', browse_sort='AZ',
+                      browse_items=lua.table_from([
+                          lua.table(id='K1', title='Known One', sub='')]),
+                      browse_page=1, browse_base_page=1,
+                      browse_done=False, followed_state='known'))
+T.UI.browse_windows = lua.table_from([
+    lua.table(start_skip=0, base_page=1, pages=10)])
+assert T.browse_known_total() == (10, False)
+assert T.page_layout().label == '1/10+'
+T.UI.browse_windows = lua.table_from([
+    lua.table(start_skip=0, base_page=1, pages=10),
+    lua.table(start_skip=90, base_page=11, pages=10)])
+assert T.browse_known_total() == (20, False)
+assert T.page_layout().label == '1/20+'  # total grows as windows load
+T.UI.browse_total_pages = 28
+assert T.browse_known_total() == (28, True)
+assert T.page_layout().label == '1/28'  # end known: no +
+T.UI.browse_total_pages = None
+T.UI.browse_windows = None
+print("browse pagination total-known OK")
+
+# --- 3. popup timing: errors 20s, notices 5s
+assert T.C.STATUS_MS == 20000 and T.C.NOTICE_MS == 5000
+for txt in ('Browse failed: boom', 'Follow failed: HTTP 500',
+            'Error: draw', 'EPUB failed writing: io_error',
+            'The Documents folder is not available to this app.'):
+    assert T.status_ms(txt) == 20000, txt
+for txt in ('Following this series.', 'Unfollowed.', 'Logged in.',
+            'Logged out.', 'No followed novel series.',
+            'Still loading parts...',
+            'No prepub releases on Sat Dec 19.'):
+    assert T.status_ms(txt) == 5000, txt
+lua.execute("AFTER48 = {}; ctx.after = function(self, ms, cb) "
+            "AFTER48[#AFTER48 + 1] = {ms = ms, cb = cb} end")
+T.set_state(lua.table(screen='home', status='Following this series.',
+                      home_mode='follows', home_items=lua.table(),
+                      home_page=1, busy=False))
+T.UI.status_seen = None
+gg, rec = mock_gg(); G.on_draw(None, gg)
+assert [a.ms for a in G.AFTER48.values()] == [5000]
+lua.execute("AFTER48 = {}")
+T.set_state(lua.table(status='Browse failed: boom'))
+gg, rec = mock_gg(); G.on_draw(None, gg)
+assert [a.ms for a in G.AFTER48.values()] == [20000]
+lua.execute("ctx.after = nil; AFTER48 = {}")
+T.set_state(lua.table(status=''))
+print("popup error/notice timing OK")
+
+# --- 4. Followed sub-lines survive cache + silent refresh
+# (regression: rows showed no sub-line at all on-device)
+today48, yesterday48 = T.recent_cache_dates()
+T.recent_cache_write(yesterday48, lua.table_from([
+    lua.table(id='SER-AMAZING', slug='amazing',
+              title='The Amazing Village Creator',
+              sub='Volume 6 Part 8', following=True)]))
+T.follows_cache_write(lua.table_from([
+    lua.table(id='SER-HEIR', slug='heir',
+              title='Heir to a Monstermancer',
+              sub='Volume 3 Part 5 \u00b7 yesterday',
+              update_sub='Volume 3 Part 5 \u00b7 yesterday',
+              update_part_id='PRT-HEIR', following=True),
+    lua.table(id='SER-AMAZING', slug='amazing',
+              title='The Amazing Village Creator', sub='',
+              following=True)]))
+# cache round-trips the update sub-line + part id
+cached48 = list(T.follows_cache_read()[0].values())
+assert cached48[0].sub == 'Volume 3 Part 5 \u00b7 yesterday'
+assert cached48[0].update_sub == 'Volume 3 Part 5 \u00b7 yesterday'
+assert cached48[0].update_part_id == 'PRT-HEIR'
+# pre-v0.4.8 8-field cache lines still read with sub-lines
+G.STORAGE['follows-cache.txt'] = (
+    'owner\tKinri\t1766188800\n'
+    'SER-OLD\told\t\tOld Series\tVolume 1 Part 2 \u00b7 yesterday'
+    '\t\tVolume 1 Part 2 \u00b7 yesterday\t0\n')
+old48 = list(T.follows_cache_read()[0].values())
+assert old48[0].update_sub == 'Volume 1 Part 2 \u00b7 yesterday'
+assert old48[0].update_part_id is None
+# restore the two-row cache, then refresh with events failing
+T.follows_cache_write(lua.table_from([
+    lua.table(id='SER-HEIR', slug='heir',
+              title='Heir to a Monstermancer',
+              sub='Volume 3 Part 5 \u00b7 yesterday',
+              update_sub='Volume 3 Part 5 \u00b7 yesterday',
+              update_part_id='PRT-HEIR', following=True),
+    lua.table(id='SER-AMAZING', slug='amazing',
+              title='The Amazing Village Creator', sub='',
+              following=True)]))
+R['https://labs.j-novel.club/app/v2/series?limit=100&skip=0&format=json'] = \
+    resp(json.dumps({'series': [
+        {'id': 'SER-HEIR', 'slug': 'heir',
+         'title': 'Heir to a Monstermancer', 'type': 'NOVEL'},
+        {'id': 'SER-AMAZING', 'slug': 'amazing',
+         'title': 'The Amazing Village Creator', 'type': 'NOVEL'}],
+        'pagination': {'lastPage': True}}))
+for _a, _b in [('2025-12-13','2025-12-15'), ('2025-12-15','2025-12-17'),
+               ('2025-12-17','2025-12-19')]:
+    R[ev_range_url(_a, _b)] = resp(ev_json([]))
+R[ev_range_url('2025-12-19', '2025-12-21')] = resp('gone', status=500)
+lua.execute("DEFER = true; DEFERRED = {}")
+T.set_state(lua.table(screen='home', status='', home_mode='follows',
+                      followed_state='unknown'))
+T.load_follows()
+instant48 = list(T.get_home()[0].values())
+# instant render: cached update + Recent-cache-seeded update
+assert instant48[0].sub == 'Volume 3 Part 5 \u00b7 yesterday', instant48[0].sub
+assert instant48[1].sub == 'Volume 6 Part 8 \u00b7 yesterday', instant48[1].sub
+flush_deferred()
+lua.execute("DEFER = false")
+fresh48 = list(T.get_home()[0].values())
+# failed events window must not blank known updates, in rows or cache
+assert fresh48[0].sub == 'Volume 3 Part 5 \u00b7 yesterday', fresh48[0].sub
+assert fresh48[1].sub == 'Volume 6 Part 8 \u00b7 yesterday', fresh48[1].sub
+assert 'Volume 3 Part 5' in G.STORAGE['follows-cache.txt']
+assert 'Volume 6 Part 8' in G.STORAGE['follows-cache.txt']
+# positively caught up (part downloaded) hides the seeded update
+T.record_download('VOL-HEIR', 'SER-HEIR', lua.table_from(['PRT-HEIR']))
+seeded48 = T.seed_follow_updates(lua.table_from([
+    lua.table(id='SER-HEIR', slug='heir',
+              title='Heir to a Monstermancer', sub='')]),
+    lua.table_from([lua.table(
+        id='SER-HEIR', slug='heir', title='Heir to a Monstermancer',
+        sub='Volume 3 Part 5 \u00b7 yesterday',
+        update_sub='Volume 3 Part 5 \u00b7 yesterday',
+        update_part_id='PRT-HEIR')]))
+assert list(seeded48.values())[0].sub == ''
+print("followed sub-lines survive cache/refresh OK")
 
 print("ALL TESTS PASSED")

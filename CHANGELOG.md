@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.4.8
+- Newest rail: 26 spots like A-Z (+ / 24 dots / -)
+- Browse pagination current/total-known, + while more may exist
+- Popup timing: errors 20s, confirmations/notices 5s
+- Fixed Followed latest-release sub-lines vanishing after cache refresh
+
 ## v0.4.7
 - Browse crash fix: one 10-page window at a time, next prefetched on last page, earlier windows refetched paging back
 - Browse pagination shows current page only
