@@ -88,6 +88,10 @@ __TEST = { crc32=crc32, safe_filename=safe_filename, clean_part_xhtml=clean_part
   load_config=load_config,
   browse_jump=F.browse_jump, page_jump=F.page_jump, draw_eye=F.draw_eye,
   page_layout=F.page_layout, rail_entries=F.rail_entries,
+  rail_dots=F.rail_dots, rail_current=F.rail_current,
+  rail_drag_event=F.rail_drag_event,
+  header_left_reserve=F.header_left_reserve,
+  header_back_cx=F.header_back_cx,
   header_action=F.header_action, is_sub=F.is_sub,
   page_strip_y=F.page_strip_y, list_bottom=list_bottom,
   browse_letter_index=F.browse_letter_index, sub_back=F.sub_back,
@@ -489,6 +493,9 @@ def button_labels():
     return [b[1] for b in T.get_buttons().values()]
 
 def press(label):
+    if label == 'Back' and T.is_sub():
+        T.tap(40, 40)  # header back arrow, top-left of the title
+        return
     T.build_buttons()
     for b in T.get_buttons().values():
         if b[1] == label:
@@ -539,8 +546,8 @@ assert (dl_x, cy1 - 14, dl_x, cy1 + 5) in dl_lines, dl_lines  # arrow shaft
 assert all(sh[5].line_width == 4 for sh in eye_lines), eye_lines
 tap_row(1)  # Part 1 row body -> preview
 assert T.get_screen() == 'preview', (T.get_screen(), T.get_status())
-assert button_labels() == ['Back'], button_labels()
-assert button_icons() == ['back'], button_icons()
+assert button_labels() == [], button_labels()  # back is in header
+assert button_icons() == [], button_icons()
 assert T.header_action() == 'download'  # top-right, not in the bar
 menu_part, menu_vol, menu_back = T.get_menu()
 assert menu_part.part_id == 'PRT-1' and menu_vol.volume_id == 'VOL-1' and menu_back == 'volume'
@@ -761,7 +768,7 @@ assert rec['rects'] == [] and rec['texts'] == [], rec
 # volume screen: download icon in the header, back-only bottom row
 T.set_state(lua.table(screen='volume', status='', current_vol=rows[1],
                       volume_page=1))
-assert button_icons() == ['back'], button_icons()
+assert button_icons() == []  # back in header, button_icons()
 assert T.header_action() == 'download'
 assert 'Download' not in button_labels(), button_labels()
 print("download icon OK")
@@ -783,8 +790,8 @@ G.on_draw(None, gg)
 texts = [t for (x, y, t) in rec['texts']]
 assert any(t.startswith('lorem ipsum') for t in texts), texts[:5]
 assert 'following' not in texts, texts  # no subtitle; header star instead
-assert button_labels() == ['Back'], button_labels()
-assert button_icons() == ['back'], button_icons()
+assert button_labels() == [], button_labels()  # back is in header
+assert button_icons() == [], button_icons()
 assert T.header_action() == 'star_filled'
 # tapping the description block opens the full description, paginated
 T.tap(100, 140)
@@ -804,8 +811,8 @@ lua.execute("__TEST.set_series('Test Series','SER-1', nil)")
 assert T.current_desc() is None
 assert T.list_top() == 74, T.list_top()  # 1-line header, no 2nd line reserved
 assert 'About' not in button_labels(), button_labels()
-assert button_labels() == ['Back'], button_labels()
-assert button_icons() == ['back'], button_icons()
+assert button_labels() == [], button_labels()  # back is in header
+assert button_icons() == [], button_icons()
 assert T.header_action() == 'star_outline'
 print("descriptions OK")
 
@@ -1135,7 +1142,7 @@ T.set_state(lua.table(screen='volume', status='', current_vol=rows_many[1],
                       volume_page=1))
 gg, rec = mock_gg(); G.on_draw(None, gg)
 title = [(x, y, t) for (x, y, t) in rec['texts'] if t.startswith('Test Series')]
-assert title and title[0][0] == 24 and title[0][1] == 24, title
+assert title and title[0][0] == 80 and title[0][1] == 24, title  # past header back arrow
 assert title[0][2] == 'Test Series Volume 1', title  # not truncated
 ind = [(x, y, t) for (x, y, t) in rec['texts'] if t.startswith('1/')]
 assert ind and 716 <= ind[0][1] < 792, ind  # pagination in bottom row
@@ -1182,7 +1189,7 @@ assert any(y == 24 and t.startswith('Ascendance of a') for (x, y, t) in texts), 
 assert any(y == 62 for (x, y, t) in texts), texts[:4]
 assert not any(t == 'following' for (x, y, t) in texts), texts
 assert T.header_action() == 'star_filled'
-assert button_icons() == ['back'], button_icons()
+assert button_icons() == []  # back in header, button_icons()
 # description padding: same gap above and below the text
 rules = sorted(sh[2] for sh in rec['shapes']
                if sh[0] == 'line' and sh[1] == 24 and sh[3] == 456)
@@ -1256,7 +1263,7 @@ assert any(t.endswith('/12') or '/1' in t for t in texts), texts[-6:]
 # rail: every other letter down the right edge, dots between
 rail = [t for (x, y, t) in rec['texts'] if x > 420 and len(t) == 1]
 # current section A is bold = double-struck, so it draws twice
-assert rail == ['A', 'A'] + list('DGJMPSVYZ'), rail
+assert rail == ['A', 'A'] + list('BDGJMPSVYZ'), rail
 # jump to Z: lands on a page containing a Z title
 assert T.browse_jump('Z') is True
 gg, rec = mock_gg(); G.on_draw(None, gg)
@@ -1645,19 +1652,13 @@ assert len(tlines) == 2 and tlines[1].endswith('~'), tlines
 assert m.h == 14 * 2 + (28 * 2 + 2) + 6 + 22, m.h
 print("truncated row height OK:", tlines, m.h)
 
-# fixed sub-screen slots: back left even with no info button
+# sub-screens: no bottom buttons (back arrow is header top-left)
 T.set_series('Test Series', 'SER-1', agg.series)
-T.set_state(lua.table(screen='desc', status=''))
-gg, rec = mock_gg(); G.on_draw(None, gg)
-btns = list(T.get_buttons().values())
-assert btns[0][1] == 'Back' and btns[0].x == 0 and btns[0].w == 88, \
-    [(b[1], b.x, b.w) for b in btns]
-T.set_state(lua.table(screen='preview', status=''))
-gg, rec = mock_gg(); G.on_draw(None, gg)
-btns = list(T.get_buttons().values())
-assert [(b[1], b.x) for b in btns] == [('Back', 0)], \
-    [(b[1], b.x) for b in btns]
-print("fixed button slots OK")
+for scr in ('desc', 'preview', 'series', 'volume'):
+    T.set_state(lua.table(screen=scr, status=''))
+    gg, rec = mock_gg(); G.on_draw(None, gg)
+    assert list(T.get_buttons().values()) == [], scr
+print("sub-screen no bottom buttons OK")
 
 # double-arrow page jump via strip taps + page_jump
 T.set_state(lua.table(screen='home', status='', home_mode='follows',
@@ -1821,11 +1822,11 @@ L = T.page_layout()
 assert L.label == '2/5'
 # glyph gaps equal: <<-to-< == <-to-numbers, mirrored right;
 # << itself is one tight glyph (chevron centers 8px apart)
-assert L.label_x - (L.prev_cx + 5) == 16, L.label_x - L.prev_cx
-assert (L.prev_cx - 5) - (L.jump_prev_cx + 9) == 16
+assert L.label_x - (L.prev_cx + 5) == 28, L.label_x - L.prev_cx
+assert (L.prev_cx - 5) - (L.jump_prev_cx + 9) == 28
 assert L.jump_prev_inner_cx - L.jump_prev_outer_cx == 8
-assert (L.next_cx - 5) - (L.label_x + L.label_w) == 16
-assert (L.jump_next_cx - 9) - (L.next_cx + 5) == 16
+assert (L.next_cx - 5) - (L.label_x + L.label_w) == 28
+assert (L.jump_next_cx - 9) - (L.next_cx + 5) == 28
 assert L.jump_next_outer_cx - L.jump_next_inner_cx == 8
 assert abs((L.prev_cx + L.next_cx) - 480) <= 1  # symmetric
 gg, rec = mock_gg(); G.on_draw(None, gg)
@@ -1864,7 +1865,7 @@ stars = [sh for sh in rec['shapes'] if sh[0] == 'polygon'
          and len(sh[1]) == 20 and max(sh[1][1::2]) < 100]
 assert stars and 419 <= min(stars[0][1][0::2]) \
     and max(stars[0][1][0::2]) <= 453, stars  # star top-right
-assert button_icons() == ['back']  # no info, no star in the bar
+assert button_icons() == []  # back in header  # no info, no star in the bar
 ind = [(x, y) for (x, y, t) in rec['texts'] if t == '1/5']
 assert ind and 716 <= ind[0][1] < 792, ind
 # star tap toggles follow
@@ -1884,8 +1885,8 @@ T.set_state(lua.table(screen='volume', status='', current_vol=rows[1],
 gg, rec = mock_gg(); G.on_draw(None, gg)
 lines = [sh[1:5] for sh in rec['shapes'] if sh[0] == 'line']
 assert (436, 41, 436, 64) in lines, lines  # download shaft, centered on title block
-assert (58, 754, 30, 754) in lines, lines  # back arrow further left
-assert button_icons() == ['back']
+assert (56, 57, 28, 57) in lines, lines  # back arrow header top-left
+assert button_icons() == []  # back in header
 lua.execute("FILES = {}")
 R['https://labs.j-novel.club/embed/v2/PRT-1/data.xhtml'] = resp(part1)
 R['https://labs.j-novel.club/embed/v2/PRT-2/data.xhtml'] = resp(part2)
@@ -1921,7 +1922,7 @@ T.set_state(lua.table(screen='desc', status='', desc_back='series',
                           [lua.table_from(['a']), lua.table_from(['b'])]),
                       desc_page=1))
 gg, rec = mock_gg(); G.on_draw(None, gg)
-assert button_icons() == ['back']
+assert button_icons() == []  # back in header
 assert any(t == '1/2' and y >= 716 for (x, y, t) in rec['texts'])
 # main tabs keep pagination above the nav bar
 for scr in ('home', 'search', 'browse'):
@@ -1963,35 +1964,34 @@ T.set_state(lua.table(screen='browse', status='', browse_items=catalog,
                       browse_page=1, browse_done=True))
 entries = list(T.rail_entries().values())
 assert [e.letter for e in entries] == list('ABCDEFGHIJKLMNOPQRSTUVWXYZ')
-assert [e.label for e in entries if e.label] == list('ADGJMPSVYZ')
+# current A: adjacent B expands; one dot per gap
+assert [e.label for e in entries if e.label] == list('ABDGJMPSVYZ')
 assert entries[0].current is True  # A section at top of page 1
 gg, rec = mock_gg(); G.on_draw(None, gg)
 rail_texts = [(t, lh) for (x, y, t), lh in zip(rec['texts'], rec['text_lh'])
               if x > 420 and len(t) == 1]
-assert [t for t, lh in rail_texts] == ['A', 'A'] + list('DGJMPSVYZ')
+assert [t for t, lh in rail_texts] == ['A', 'A'] + list('BDGJMPSVYZ')
 assert rail_texts[0][1] == 28 and rail_texts[2][1] == 22  # bold = bigger
 dots = [sh for sh in rec['shapes'] if sh[0] == 'circle' and sh[1] > 420 and sh[2] < 716]
-assert len(dots) == 16 and all(sh[3] == 3 for sh in dots), dots
+assert len(dots) == 8 and all(sh[3] == 3 for sh in dots), dots
 assert not any(sh[0] == 'circle' and sh[3] == 13 for sh in rec['shapes'])
 dividers = [sh for sh in rec['shapes'] if sh[0] == 'line'
             and sh[1] == 24 and sh[2] == sh[4] and sh[2] > 130]
 assert dividers and all(sh[3] == 412 for sh in dividers), dividers
 print("rail letters/dots/bold/divider OK")
-# current section is a skipped letter: its dot is bold
+# current section a skipped letter: it + neighbours expand, bold
 b_first = lua.table_from([
     lua.table(id='B%d' % i, title='B title %02d' % i, sub='author')
     for i in range(30)])
 T.set_state(lua.table(screen='browse', status='', browse_items=b_first,
                       browse_page=1, browse_done=True))
 entries = list(T.rail_entries().values())
-assert entries[1].letter == 'B' and entries[1].label is None
+assert entries[1].letter == 'B' and entries[1].label == 'B'
 assert entries[1].current is True
+assert [e.label for e in entries if e.label] == list('ABCDGJMPSVYZ')
 gg, rec = mock_gg(); G.on_draw(None, gg)
-dots = [sh for sh in rec['shapes'] if sh[0] == 'circle' and sh[1] > 420 and sh[2] < 716]
-bold_dots = [sh for sh in dots if sh[3] == 6]
-assert len(bold_dots) == 1 and bold_dots[0][2] == entries[1].cy, dots
 assert not any(sh[0] == 'circle' and sh[3] == 13 for sh in rec['shapes'])
-print("rail bold dot for skipped letter OK")
+print("rail adjacent expansion for skipped letter OK")
 # dot tap jumps to the skipped letter
 T.set_state(lua.table(screen='browse', status='', browse_items=catalog,
                       browse_page=1, browse_done=True))
@@ -2150,7 +2150,7 @@ T.set_state(lua.table(screen='browse', status='', browse_items=catalog,
 lua.execute("DEFER = true")
 T.open_series('SER-NAV', nav_agg['series']['title'], 'browse', True)
 assert T.get_screen() == 'series' and T.get_loading() == 'series'
-T.tap(80, 754)  # back arrow, mid-load
+T.tap(40, 40)  # header back arrow, mid-load
 assert T.get_screen() == 'browse', T.get_screen()
 flush_deferred()
 lua.execute("DEFER = false")
@@ -2192,7 +2192,7 @@ lua.execute("DEFER = true; FILES = {}")
 R['https://labs.j-novel.club/embed/v2/PRT-1/data.xhtml'] = resp(part1)
 R['https://labs.j-novel.club/embed/v2/PRT-2/data.xhtml'] = resp(part2)
 T.tap(436, 43)  # start download from header
-T.tap(80, 754)  # back during download: blocked, explained
+T.tap(40, 40)  # header back during download: blocked, explained
 assert T.get_screen() == 'volume'
 assert 'download in progress' in T.get_status(), T.get_status()
 flush_deferred(); lua.execute("DEFER = false")
@@ -2223,7 +2223,7 @@ for body in ('[]', '{}', '{"series":[]}',
     assert 'Nothing here yet.' in texts, (body, texts)
 print("empty search shapes OK")
 
-# --- 11. settings facts wrap within margins, spaced, maker blurb
+# --- 11. settings facts wrap within margins, spaced, About footer
 T.set_state(lua.table(screen='settings', status='', token='<redacted>'))
 gg, rec = mock_gg(); G.on_draw(None, gg)
 body = [(x, y, t) for (x, y, t) in rec['texts'] if y > 100]
@@ -2231,37 +2231,46 @@ joined = ' '.join(t for (x, y, t) in body)
 for fact in ('EPUBs save to the Downloads folder.',
              'Open them from your Bookshelf in the regular reader.',
              'Logging out removes the login token.',
-             'Built in conjunction with Muse (Meta AI) using '
-             'AI pair-programming; design, testing, and product '
-             'decisions by jpazer.'):
+             'Version ' + T.C.VERSION,
+             'Developed by jpazer',
+             'Built in conjunction with Muse (Meta AI)'):
     assert fact in joined, (fact, joined)
+assert 'pair-programming' not in joined  # long blurb gone in-app
 for (x, y, t) in body:  # nothing clips at the right edge
     assert x >= 24 and x + len(t) * 9 <= 456, (x, y, t)
-ys = [y for (x, y, t) in body if t != 'Log out']
-assert all(b - a >= 30 for a, b in zip(ys, ys[1:])), ys  # spacing
+fact_ys = [y for (x, y, t) in body if t != 'Log out'
+           and not t.startswith(('Version', 'Developed', 'Built'))]
+assert all(b - a >= 30 for a, b in zip(fact_ys, fact_ys[1:])), fact_ys
 logout_y = [y for (x, y, t) in rec['texts'] if t == 'Log out']
-assert logout_y and logout_y[0] > ys[-1] + 22, (logout_y, ys)
+assert logout_y and logout_y[0] > fact_ys[-1] + 22, (logout_y, fact_ys)
 L = T.settings_layout()
 assert L.logout.y + L.logout.h <= 674
-print("settings wrap/spacing/blurb OK:", ys)
+footer = list(L.footer.values())
+assert [l.text for l in footer] == [
+    'Version ' + T.C.VERSION, 'Developed by jpazer',
+    'Built in conjunction with Muse (Meta AI)']
+assert all(l.y > L.logout.y + L.logout.h for l in footer)  # under Log out
+assert footer[-1].y < 716  # above the nav bar
+print("settings wrap/spacing/footer OK:", fact_ys)
 
-# --- 12. icon: 96x96, light background, single rounded border
+# --- 12. icon: 96x96, bold J on white, NO border (firmware draws it)
 from PIL import Image
 icon = Image.open('/home/hatch/workspace/jnovel-inkapp/app/icon.png')
 assert icon.size == (96, 96), icon.size
 px = icon.convert('L').load()
 for corner in ((0, 0), (95, 0), (0, 95), (95, 95), (4, 4), (91, 91)):
     assert px[corner] > 200, (corner, px[corner])  # light corners
-assert px[48, 9] < 100 and px[48, 86] < 100  # border top/bottom
-assert px[9, 48] < 100 and px[86, 48] < 100  # border sides
-assert px[20, 20] > 200 and px[76, 76] > 200  # light inside, no 2nd border
+edge = [px[xx, 0] for xx in range(96)] + [px[xx, 95] for xx in range(96)] \
+    + [px[0, yy] for yy in range(96)] + [px[95, yy] for yy in range(96)]
+assert all(v > 200 for v in edge)  # no border drawn in the icon
+assert px[20, 20] > 200 and px[76, 76] > 200
 dark = sum(1 for yy in range(96) for xx in range(96) if px[xx, yy] < 128)
-assert 800 < dark < 3000, dark  # border + J, not a heavy dark square
+assert 400 < dark < 2000, dark  # just the J
 print("icon OK: 96x96 light, dark px", dark)
 
 # manifest version
 manifest = json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))
-assert manifest['version'] == '0.4.1', manifest
+assert manifest['version'] == T.C.VERSION, manifest
 
 
 
@@ -2332,8 +2341,8 @@ def retained_bytes(r):
     return sum(len(str(v)) for v in dict(r.items()).values()
                if isinstance(v, str))
 
-# --- 1. header icon centered on title block; back further left;
-# pagination centered in the space that's left
+# --- 1. header icon centered on title block; back arrow top-left
+# of the title; pagination screen-centered
 T.set_series('Short', 'SER-1', None)
 T.set_state(lua.table(screen='series', status='', series_rows=many_rows(30),
                       series_page=1, series_following=True))
@@ -2346,17 +2355,19 @@ T.set_state(lua.table(screen='volume', status='', current_vol=rows[1],
                       volume_page=1))
 assert T.header_icon_cy() == 57, T.header_icon_cy()  # title + subtitle
 L = T.page_layout()
-assert L.center_x == 284, L.center_x  # (88 + 480) / 2
-assert abs((L.label_x + L.label_w / 2) - 284) <= 1, (L.label_x, L.label_w)
+assert L.center_x == 240, L.center_x  # screen-centered on sub-screens
+assert abs((L.label_x + L.label_w / 2) - 240) <= 1, (L.label_x, L.label_w)
 gg, rec = mock_gg(); G.on_draw(None, gg)
-assert (58, 754, 30, 754) in [sh[1:5] for sh in rec['shapes']
-                              if sh[0] == 'line']  # back cx=44
-btns = list(T.get_buttons().values())
-assert btns[0].x == 0 and btns[0].w == 88
+# back arrow in the header: cx=42, cy = title-block center (57)
+assert (56, 57, 28, 57) in [sh[1:5] for sh in rec['shapes']
+                            if sh[0] == 'line'], rec['shapes'][:8]
+assert list(T.get_buttons().values()) == []  # no bottom buttons
+title_x = [x for (x, y, t) in rec['texts'] if t.startswith('Test Series')]
+assert title_x == [80], title_x  # SIDE + back reserve
 T.set_state(lua.table(screen='home', status='', home_mode='follows',
                       home_items=series_items(30), home_page=2))
-assert T.page_layout().center_x == 240  # main tabs: full width
-print("header center / back left / pagination remaining-space OK")
+assert T.page_layout().center_x == 240
+print("header back top-left / pagination screen-centered OK")
 
 # --- 2+3. pressed state: tapped control only, no box, clears ~1s;
 # tight double glyphs with equal glyph gaps (also on sub-screens)
@@ -2393,9 +2404,9 @@ T.set_state(lua.table(screen='series', status='', series_rows=many_rows(30),
                       series_page=2))
 L = T.page_layout()
 assert (L.prev_cx - 5) - (L.jump_prev_cx + 9) == \
-    L.label_x - (L.prev_cx + 5) == 16
+    L.label_x - (L.prev_cx + 5) == 28
 assert (L.jump_next_cx - 9) - (L.next_cx + 5) == \
-    (L.next_cx - 5) - (L.label_x + L.label_w) == 16
+    (L.next_cx - 5) - (L.label_x + L.label_w) == 28
 assert L.jump_prev_inner_cx - L.jump_prev_outer_cx == 8
 print("pressed state no-box/1s + tight glyph gaps OK")
 
@@ -2458,12 +2469,12 @@ assert T.get_recent_offset() == 0
 assert 'No prepub releases on Sat Dec 20' in T.get_status()
 print("recent previous-day fallback OK")
 
-# --- 6. Browse rail: A D G J M P S V Y Z, dots, end space, bold
+# --- 6. Browse rail: one dot per gap, adjacent expansion, bold A
 T.set_state(lua.table(screen='browse', status='', browse_items=catalog,
                       browse_page=1, browse_done=True))
 entries = list(T.rail_entries().values())
-assert [e.label for e in entries if e.label] == list('ADGJMPSVYZ')
-assert [e.letter for e in entries if not e.label] == list('BCEFHIKLNOQRTUWX')
+assert [e.label for e in entries if e.label] == list('ABDGJMPSVYZ')
+assert [e.letter for e in entries if not e.label] == list('CEFHIKLNOQRTUWX')
 assert entries[0].cy >= T.list_top() + 20, entries[0].cy
 assert entries[-1].cy <= T.list_bottom() - 20, entries[-1].cy
 for e in entries:  # every slot, dot or letter, taps to its letter
@@ -2472,21 +2483,22 @@ assert entries[0].current is True
 gg, rec = mock_gg(); G.on_draw(None, gg)
 rail_texts = [(t, lh) for (x, y, t), lh in zip(rec['texts'], rec['text_lh'])
               if x > 420 and len(t) == 1]
-assert [t for t, lh in rail_texts] == ['A', 'A'] + list('DGJMPSVYZ')
-assert rail_texts[0][1] == 28  # current letter bold
+assert [t for t, lh in rail_texts] == ['A', 'A'] + list('BDGJMPSVYZ')
+assert rail_texts[0][1] == 28  # A bold on load
 dots = [sh for sh in rec['shapes']
         if sh[0] == 'circle' and sh[1] > 420 and sh[2] < 716]
-assert len(dots) == 16 and all(sh[3] == 3 for sh in dots), dots
-# current section a skipped letter: bold dot; Z is a bold letter
+assert len(dots) == 8 and all(sh[3] == 3 for sh in dots), dots
+# current section a skipped letter: it expands and is bold
 T.set_state(lua.table(screen='browse', status='', browse_items=b_first,
                       browse_page=1, browse_done=True))
 entries = list(T.rail_entries().values())
 assert entries[1].letter == 'B' and entries[1].current is True
+assert entries[1].label == 'B'
 gg, rec = mock_gg(); G.on_draw(None, gg)
-bold_dots = [sh for sh in rec['shapes'] if sh[0] == 'circle'
-             and sh[1] > 420 and sh[2] < 716 and sh[3] == 6]
-assert len(bold_dots) == 1 and bold_dots[0][2] == entries[1].cy
-print("rail letters/dots/padding/bold OK")
+rail_texts = [(t, lh) for (x, y, t), lh in zip(rec['texts'], rec['text_lh'])
+              if x > 420 and len(t) == 1]
+assert [t for t, lh in rail_texts] == list('A') + ['B', 'B'] + list('CDGJMPSVYZ')
+print("rail one-dot/adjacent/padding/bold OK")
 
 # --- 7. MEMORY: bare rows at parse time, retained-field counts
 big_desc = 'lorem ipsum dolor sit amet ' * 80  # ~2.2 KB
@@ -2622,7 +2634,7 @@ assert not flags.epub_job and not flags.dl_progress \
     and not flags.dl_pending and flags.busy is None \
     and not flags.pending and flags.loading is None, flags
 assert 'Nothing was saved' in T.get_status()
-T.tap(44, 754)  # back still works after the failed download
+T.tap(40, 40)  # header back still works after failed download
 assert T.get_screen() == 'series', T.get_screen()
 R['https://labs.j-novel.club/embed/v2/PRT-1/data.xhtml'] = \
     resp('nope', status=403)
@@ -2635,13 +2647,13 @@ assert T.get_screen() == 'volume'
 assert flags.loading is None and flags.busy is None \
     and not flags.dl_pending and not flags.epub_job, flags
 assert 'Preview failed' in T.get_status()
-T.tap(44, 754)
+T.tap(40, 40)
 assert T.get_screen() == 'series'
 # stale in-progress flag (the on-device stuck navigation): tap recovers
 T.set_state(lua.table(screen='volume', status='', current_vol=rows[1],
                       volume_page=1, series_rows=rows, series_page=1))
 T.set_stale_download()
-T.tap(44, 754)
+T.tap(40, 40)
 assert T.get_screen() == 'series', T.get_screen()
 flags = T.get_flags()
 assert not flags.epub_job and not flags.dl_progress, flags
@@ -2693,10 +2705,124 @@ assert box[2] >= label_w + 56, box  # proper padding
 assert abs((box[0] + box[2] / 2) - 284) <= 1, box  # centered in remainder
 print("completion spaced lines + Go to series padding OK:", segs, box)
 
-# --- 10. settings wrap/spacing/blurb (also covered above)
+# --- 10. settings wrap/spacing/footer (also covered above)
 L = T.settings_layout()
 assert all(l.x + len(l.text) * 9 <= 456 for l in L.lines.values())
 assert any('jpazer' in l.text for l in L.lines.values())
 print("settings layout within margins OK")
+
+# ================= v0.4.2 =================
+lua.execute("ctx.after = nil; DEFER = false")
+T.UI.flash = None; T.UI.rail_target = None; T.UI.rail_drag = None
+T.UI.loading = None
+
+# --- 1. rail expansion states: at D, C and E visible; one dot/gap
+T.set_state(lua.table(screen='browse', status='', browse_items=catalog,
+                      browse_page=1, browse_done=True))
+T.UI.rail_target = 'D'
+entries = list(T.rail_entries().values())
+assert [e.label for e in entries if e.label] == list('ACDEGJMPSVYZ'), \
+    [e.label for e in entries if e.label]
+dots = list(T.rail_dots().values())
+assert len(dots) == 8, [(d.letter, d.cy) for d in dots]
+# dot between A and C sits on B's slot; D-E adjacent, no dot there
+assert dots[0].letter == 'B' and dots[0].cy == entries[1].cy
+assert all(d.letter not in 'CDE' for d in dots)
+T.UI.rail_target = 'Z'
+entries = list(T.rail_entries().values())
+assert [e.label for e in entries if e.label] == list('ADGJMPSVYZ')
+assert entries[25].current is True and entries[24].label == 'Y'
+T.UI.rail_target = None
+# empty/loading Browse: A highlighted on load
+T.set_state(lua.table(screen='browse', status='',
+                      browse_items=lua.table(), browse_page=1,
+                      browse_done=False))
+assert T.rail_current() == 'A'
+entries = list(T.rail_entries().values())
+assert entries[0].current is True and entries[1].label == 'B'
+gg, rec = mock_gg(); G.on_draw(None, gg)
+rail_texts = [(t, lh) for (x, y, t), lh in zip(rec['texts'], rec['text_lh'])
+              if x > 420 and len(t) == 1]
+assert rail_texts[0] == ('A', 28), rail_texts[:3]
+print("rail expansion states + A on load OK")
+
+# --- 2. rail touch-drag: highlight follows finger, jump on lift
+T.set_state(lua.table(screen='browse', status='', browse_items=catalog,
+                      browse_page=1, browse_done=True))
+entries = list(T.rail_entries().values())
+def pointer(phase, x, y, gesture=None):
+    ev = lua.table(type='pointer', phase=phase, x=x, y=y)
+    if gesture: ev.gesture = gesture
+    return G.on_input(None, ev)
+pointer('down', 452, entries[0].cy)
+assert T.UI.rail_drag == 'A'
+assert T.get_browse()[1] == 1  # no jump yet
+pointer('move', 452, entries[12].cy)  # slide to M
+assert T.UI.rail_drag == 'M'
+assert T.rail_current() == 'M'
+entries_m = list(T.rail_entries().values())
+assert [e.label for e in entries_m if e.label] == list('ADGJL M N PS V Y Z'.replace(' ', ''))
+gg, rec = mock_gg(); G.on_draw(None, gg)
+rail_texts = [(t, lh) for (x, y, t), lh in zip(rec['texts'], rec['text_lh'])
+              if x > 420 and len(t) == 1]
+assert ('M', 28) in rail_texts, rail_texts  # M bold under finger
+assert T.get_browse()[1] == 1  # still no jump while dragging
+pointer('move', 452, entries[12].cy + 2)  # same letter: no churn
+assert T.UI.rail_drag == 'M'
+pointer('up', 452, entries[12].cy, gesture='swipe_down')
+assert T.UI.rail_drag is None
+gg, rec = mock_gg(); G.on_draw(None, gg)
+assert any(t.startswith('M title') for (x, y, t) in rec['texts']), \
+    rec['texts'][:6]  # jump landed on lift
+# plain tap on rail still works (down+up same letter)
+entries = list(T.rail_entries().values())
+pointer('down', 452, entries[6].cy)
+pointer('up', 452, entries[6].cy, gesture='tap')
+gg, rec = mock_gg(); G.on_draw(None, gg)
+assert any(t.startswith('G title') for (x, y, t) in rec['texts'])
+# drag starting off-rail does nothing; move/up without down ignored
+pointer('down', 200, entries[0].cy)
+assert T.UI.rail_drag is None
+pointer('move', 452, entries[20].cy)
+assert T.UI.rail_drag is None
+pointer('up', 200, entries[0].cy, gesture='tap')
+print("rail drag highlight + jump on lift OK")
+
+# --- 3. header back arrow: series/volume/preview/desc, fat zone
+T.set_series('Test Series', 'SER-1', agg.series)
+T.set_state(lua.table(screen='volume', status='', current_vol=rows[1],
+                      volume_page=1, series_rows=rows, series_page=1))
+T.tap(40, 40)
+assert T.get_screen() == 'series', T.get_screen()
+T.set_state(lua.table(screen='desc', status=''))
+T.tap(88, 40)  # edge of the fat zone
+assert T.get_screen() == 'series', T.get_screen()
+# bottom row on sub-screens is pagination only (no back there)
+T.set_state(lua.table(screen='series', status='',
+                      series_rows=many_rows(30), series_page=2))
+T.tap(30, 754)  # far left bottom: << jump, not back
+assert T.get_screen() == 'series'
+L = T.page_layout()
+assert L.center_x == 240 and L.gap == 28  # centered, bigger gaps
+print("header back + bottom pagination-only OK")
+
+# --- 4. Settings About footer exact text/order/placement
+T.set_state(lua.table(screen='settings', status='', token='<redacted>'))
+L = T.settings_layout()
+footer = list(L.footer.values())
+assert [l.text for l in footer] == [
+    'Version 0.4.2', 'Developed by jpazer',
+    'Built in conjunction with Muse (Meta AI)'], \
+    [l.text for l in footer]
+assert T.C.VERSION == '0.4.2'
+assert footer[0].y > L.logout.y + L.logout.h
+assert footer[-1].y + 22 <= 716  # above nav
+gg, rec = mock_gg(); G.on_draw(None, gg)
+texts = [t for (x, y, t) in rec['texts']]
+for t in ('Version 0.4.2', 'Developed by jpazer',
+          'Built in conjunction with Muse (Meta AI)'):
+    assert t in texts, texts
+assert not any('pair-programming' in t for t in texts)
+print("settings About footer OK")
 
 print("ALL TESTS PASSED")

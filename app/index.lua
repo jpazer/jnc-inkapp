@@ -84,6 +84,16 @@
 -- Error/status text stays ~15s. Completion text is spaced lines
 -- with a padded Go to series button; Settings facts wrap within
 -- the margins with more spacing and a maker blurb.
+-- v0.4.2: back arrow moves to the top-left of the title on
+-- series/volume/preview/description (pagination screen-centers
+-- again, with bigger gaps for fat fingers); Browse rail shows
+-- one dot between labeled letters, expands the letters adjacent
+-- to the current one, bolds A on load, and supports touch-drag
+-- (highlight follows the finger, jump lands on lift); Settings
+-- gains an About footer (version / Developed by jpazer / Built
+-- in conjunction with Muse (Meta AI)) under Log out, replacing
+-- the longer blurb; icon is just a bold J on white (the
+-- firmware draws its own rounded border).
 -- v0.3.9: thin row dividers (header rule stays thick, end divider
 -- kept), followed-update matching hardened, skeleton dividers, row
 -- height truncation fix, rounder eye, 5-page full-height preview
@@ -103,6 +113,7 @@ local BTN_Y = H - BTN_H - 8   -- nav bar is the bottom-most element
 -- C/UI/F group constants, v0.3.7 state and helpers: the main chunk is
 -- near Lua's 200-local limit, so new names live in these tables.
 local C = {
+  VERSION = '0.4.2',  -- single source; manifest.json must match
   PAGE_H = 42,        -- page-indicator strip, ABOVE the nav bar (fat-thumb)
   ROW_PAD = 14,       -- equal padding above title / below sub-line
   ICON_LW = 4,        -- Desktop-weight icon strokes (kept)
@@ -111,10 +122,13 @@ local C = {
   LIST_GAP = 20,      -- breathing room: last row -> pagination strip
   DAY_STRIP_H = 56,   -- Recent day-selector strip height
   PAGE_LW = 2,        -- pagination chevrons: thinner than icon strokes
-  PAGE_GAP = 16,      -- equal gap between glyphs: «-to-‹ and ‹-to-label
+  PAGE_GAP = 28,      -- equal gap between glyphs: «-to-‹ and ‹-to-label
+                      -- (bigger for fat fingers; pagination centers)
   PAGE_DOUBLE_DX = 8, -- « is ONE tight glyph: its chevrons sit 8px apart
   HEAD_ICON_DX = 56,  -- header width reserved for the top-right icon
-  BACK_W = 88,        -- sub-screen back zone; pagination centers after it
+  HEAD_BACK_DX = 56,  -- header width reserved for top-left back arrow
+  HEAD_BACK_W = 92,   -- fat tap zone for the header back arrow
+  BACK_W = 88,        -- bottom back zone (done / settings-login only)
   RAIL_PAD = 20,      -- Browse rail: breathing room at top and bottom
   STATUS_MS = 15000,  -- error/status text stays ~15s (was 5s)
   FLASH_MS = 1000,    -- pressed-state highlight clears after ~1s
@@ -213,7 +227,7 @@ F.free_browse = function()
   browse_post_failed = false
   UI.browse_all, UI.browse_loading, UI.browse_letter = nil, nil, nil
   UI.browse_index, UI.browse_index_n, UI.browse_index_items = nil, nil, nil
-  UI.rail_target = nil
+  UI.rail_target, UI.rail_drag = nil, nil
   F.clear_layout_caches()
   if had then F.gc() end
 end
@@ -2370,7 +2384,7 @@ F.reset_flags = function()
   pending = nil
   UI.loading, UI.dl_progress, UI.dl_pending = nil, nil, nil
   UI.browse_loading, UI.page_pending, UI.page_queue = nil, nil, nil
-  UI.rail_target, UI.flash, UI.follow_pending = nil, nil, nil
+  UI.rail_target, UI.rail_drag, UI.flash, UI.follow_pending = nil, nil, nil, nil
   F.clear_layout_caches()
   F.gc()
 end
@@ -2925,9 +2939,17 @@ F.header_icon_cx = function() return W - SIDE - 20 end
 F.header_reserve = function()
   return F.header_action() and C.HEAD_ICON_DX or 0
 end
+-- Back arrow top-left of the title on sub-screens (where it
+-- belongs; the bottom row is then pagination's alone). The
+-- title shifts right past it and wraps in the width left
+-- between the back arrow and the top-right action icon.
+F.header_left_reserve = function()
+  return (F.is_sub and F.is_sub()) and C.HEAD_BACK_DX or 0
+end
+F.header_back_cx = function() return SIDE + 18 end
 
-local function header_title_lines(title, reserve)
-  local width = W - 2 * SIDE - (reserve or 0)
+local function header_title_lines(title, reserve, left)
+  local width = W - 2 * SIDE - (reserve or 0) - (left or 0)
   local lines = {}
   wrap_into(lines, tostring(title or ''), 'large', width)
   if #lines == 0 then lines = { '' } end
@@ -2942,8 +2964,8 @@ end
 -- Dynamic header height: one title line when the title fits, two only
 -- when wrapping needs it -- no reserved second line, so the reclaimed
 -- space goes to the rows/description below.
-local function header_bottom_for(title, sub, reserve)
-  local n = #header_title_lines(title, reserve)
+local function header_bottom_for(title, sub, reserve, left)
+  local n = #header_title_lines(title, reserve, left)
   return 24 + n * line_height('large') + ((sub and sub ~= '') and 34 or 12)
 end
 
@@ -2998,7 +3020,8 @@ end
 
 header_bottom = function()
   local title, sub = current_header()
-  return header_bottom_for(title, sub, F.header_reserve())
+  return header_bottom_for(title, sub, F.header_reserve(),
+    F.header_left_reserve())
 end
 
 -- Header action icon vertically centered with the whole title
@@ -3006,24 +3029,27 @@ end
 -- on volume/preview the subtitle made it sit visibly high.
 F.header_icon_cy = function()
   local title, sub = current_header()
-  local bottom = header_bottom_for(title, sub, F.header_reserve())
+  local bottom = header_bottom_for(title, sub, F.header_reserve(),
+    F.header_left_reserve())
   local content_bottom = bottom - ((sub and sub ~= '') and 6 or 12)
   return math.floor((24 + content_bottom) / 2)
 end
 
 local function draw_header(gg, title, sub)
   local reserve = F.header_reserve()
-  local lines = header_title_lines(title, reserve)
+  local left = F.header_left_reserve()
+  local lines = header_title_lines(title, reserve, left)
   local y = 24
   for _, l in ipairs(lines) do
-    gg:text(SIDE, y, l, { font = font('large') })
+    gg:text(SIDE + left, y, l, { font = font('large') })
     y = y + line_height('large')
   end
   if sub and sub ~= '' then
-    gg:text(SIDE, y + 6, fit(sub, 'small', W - 2 * SIDE - reserve),
+    gg:text(SIDE + left, y + 6,
+      fit(sub, 'small', W - 2 * SIDE - reserve - left),
       { font = font('small') })
   end
-  local bottom = header_bottom_for(title, sub, reserve)
+  local bottom = header_bottom_for(title, sub, reserve, left)
   gg:line(SIDE, bottom, W - SIDE, bottom, { line_width = C.HEAD_LW })
 end
 
@@ -3093,9 +3119,9 @@ local function status_lines()
 end
 
 -- Sub-screens (series/volume/preview/description) carry their
--- pagination in the bottom row beside the back arrow, so their
--- content runs down to the bottom row. Main tabs keep pagination
--- in its strip above the nav bar.
+-- pagination in the bottom row (back arrow is top-left in the
+-- header now), so their content runs down to the bottom row.
+-- Main tabs keep pagination in its strip above the nav bar.
 F.is_sub = function()
   return screen == 'series' or screen == 'volume'
     or screen == 'preview' or screen == 'desc'
@@ -3281,9 +3307,10 @@ F.draw_done = function(gg)
 end
 
 -- Settings body: facts wrapped within the margins (the middle
--- fact used to clip at the right edge), generous spacing, maker
--- blurb, and Log out above the navigation bar. One layout
--- function feeds both drawing and tap hit-testing.
+-- fact used to clip at the right edge), generous spacing, Log
+-- out above the navigation bar, and an About footer under Log
+-- out / above the nav. One layout function feeds both drawing
+-- and tap hit-testing.
 local function settings_layout()
   local width = W - 2 * SIDE
   local lh = line_height('small')
@@ -3292,9 +3319,6 @@ local function settings_layout()
     'Open them from your Bookshelf in the regular reader.',
     'Logging out removes the login token.',
   }
-  local blurb = 'Built in conjunction with Muse (Meta AI) using '
-    .. 'AI pair-programming; design, testing, and product '
-    .. 'decisions by jpazer.'
   local lines = {}
   local y = header_bottom() + 40
   local note_y = y
@@ -3307,20 +3331,27 @@ local function settings_layout()
     end
     y = y + 20  -- space between facts
   end
-  y = y + 16
-  local blurb_y = y
-  local wrapped = {}
-  wrap_into(wrapped, blurb, 'small', width)
-  for _, l in ipairs(wrapped) do
-    lines[#lines + 1] = { text = l, x = SIDE, y = y, blurb = true }
-    y = y + lh + 8
+  local logout = token and { x = SIDE, y = y + 12, w = 220, h = 64 }
+    or nil
+  -- About footer, anchored above the nav bar
+  local footer_texts = {
+    'Version ' .. C.VERSION,
+    'Developed by jpazer',
+    'Built in conjunction with Muse (Meta AI)',
+  }
+  local footer = {}
+  local fy = BTN_Y - 18 - #footer_texts * (lh + 6)
+  for _, t in ipairs(footer_texts) do
+    local line = { text = t, x = SIDE, y = fy, footer = true }
+    footer[#footer + 1] = line
+    lines[#lines + 1] = line
+    fy = fy + lh + 6
   end
   return {
     note_y = note_y,
-    blurb_y = blurb_y,
     lines = lines,
-    logout = token and { x = SIDE, y = y + 28, w = 220, h = 64 }
-      or nil,
+    footer = footer,
+    logout = logout,
   }
 end
 
@@ -3622,12 +3653,15 @@ local function draw_rows(gg, items, page, kind)
   end
 end
 
--- Rail entries: skip two letters per dot, Z at the end --
--- A · · D · · G · · J · · M · · P · · S · · V · · Y Z -- with
--- breathing room at the top and bottom. Dots are tappable and
--- jump to their skipped letter. `current` is the section at the
--- top of the page (or the tapped target while its jump loads);
--- the current letter is bold, a current dot is bigger.
+-- Rail: base letters every three (A D G J M P S V Y) plus Z,
+-- ONE dot between labeled letters (not one per skipped letter),
+-- and the letters adjacent to the current one expand into view
+-- (at D, C and E show instead of dots). `current` is the drag
+-- selection while a finger is on the rail, else the tapped
+-- target while its jump loads, else the section at the top of
+-- the page, else A (Browse starts there, so A is bold on load).
+-- The current letter is always labeled and bold. Every letter
+-- keeps its slot for tap/drag mapping (rail_letter_at).
 F.rail_geometry = function()
   local top, bottom = list_top(), list_bottom()
   local pad = C.RAIL_PAD
@@ -3640,21 +3674,29 @@ F.rail_letter_at = function(y)
     math.floor((y - top) / slot) + 1))
   return string.char(string.byte('A') + i - 1)
 end
-F.rail_entries = function()
-  local top, slot = F.rail_geometry()
-  local cur = UI.rail_target
-  if not cur and #browse_items > 0 then
+F.rail_current = function()
+  if UI.rail_drag then return UI.rail_drag end
+  if UI.rail_target then return UI.rail_target end
+  if #browse_items > 0 then
     local starts = F.page_starts(browse_items, 'browse_list')
     local first = browse_items[starts[math.min(browse_page, #starts)] or 1]
-    cur = first and F.browse_initial(first.title) or nil
+    local cur = first and F.browse_initial(first.title) or nil
+    if cur then return cur end
   end
+  return 'A'
+end
+F.rail_entries = function()
+  local top, slot = F.rail_geometry()
+  local cur = F.rail_current()
+  local cur_i = string.byte(cur) - string.byte('A') + 1
   local entries = {}
   for i = 1, 26 do
     local letter = string.char(string.byte('A') + i - 1)
     local labeled = (i - 1) % 3 == 0 or letter == 'Z'
+      or math.abs(i - cur_i) <= 1
     entries[i] = {
       letter = letter,
-      label = labeled and letter or nil,  -- nil = dot
+      label = labeled and letter or nil,  -- nil = skipped
       cx = W - SIDE - 18,
       cy = top + math.floor(slot * (i - 0.5)),
       slot_h = slot,
@@ -3663,9 +3705,32 @@ F.rail_entries = function()
   end
   return entries
 end
+-- One dot per gap between consecutive labeled letters, centered
+-- in the gap (a single skipped letter: dot on its slot).
+F.rail_dots = function(entries)
+  entries = entries or F.rail_entries()
+  local dots, prev = {}, nil
+  for i, e in ipairs(entries) do
+    if e.label then
+      if prev and i - prev > 1 then
+        dots[#dots + 1] = {
+          cx = e.cx,
+          cy = math.floor((entries[prev].cy + e.cy) / 2),
+          letter = entries[math.floor((prev + i) / 2)].letter,
+        }
+      end
+      prev = i
+    end
+  end
+  return dots
+end
 
 F.draw_browse_rail = function(gg)
-  for _, e in ipairs(F.rail_entries()) do
+  local entries = F.rail_entries()
+  for _, d in ipairs(F.rail_dots(entries)) do
+    gg:circle(d.cx, d.cy, 3, { fill = true })
+  end
+  for _, e in ipairs(entries) do
     if e.label then
       if e.current then
         -- bold: larger font, double-struck (no bold face on device)
@@ -3680,9 +3745,6 @@ F.draw_browse_rail = function(gg)
           e.cy - math.floor(line_height('small') / 2), e.label,
           { font = font('small') })
       end
-    else
-      -- skipped letter: a dot, bold (bigger) when current
-      gg:circle(e.cx, e.cy, e.current and 6 or 3, { fill = true })
     end
   end
 end
@@ -3761,13 +3823,21 @@ F.draw_header_action = function(gg)
   end
 end
 
+-- Back arrow top-left of the title on sub-screens, vertically
+-- centered with the title block like the action icon.
+F.draw_header_back = function(gg)
+  if not F.is_sub() then return end
+  draw_icon(gg, 'back', F.header_back_cx(), F.header_icon_cy())
+end
+
 -- Bottom bar, home-screen style: no boxes around icons, every button in
 -- an equal slot spread across the full width, generous tap targets.
 -- Text buttons keep a light outline with proper padding. The
 -- current section gets a dot under its icon. Rects are stored on
 -- the buttons for tap hit-testing. Sub-screens/done: the back
 -- arrow sits further left (its own narrow zone) and everything
--- else -- pagination, Go to series -- centers in the space left.
+-- else (Go to series) centers in the space left. Sub-screens
+-- have no bottom buttons at all: back is in the header.
 local function draw_buttons(gg)
   local n = #buttons
   if n == 0 then return end
@@ -3832,8 +3902,8 @@ end
 -- glyphs. The gap between glyphs is equal everywhere: the
 -- «-to-‹ gap equals the ‹-to-numbers gap (mirrored on the
 -- right) -- not equal spacing between every individual arrow.
--- Centered on main tabs; on sub-screens centered in the space
--- left of the back arrow. Both sides always draw so the strip
+-- Screen-centered everywhere (the back arrow moved to the
+-- header top-left). Both sides always draw so the strip
 -- is symmetric and stable; on a sub-screen's page 1 the ‹ is
 -- live (it goes back), elsewhere end arrows are no-ops.
 F.page_layout = function()
@@ -3843,8 +3913,7 @@ F.page_layout = function()
   local label = page .. '/' .. count
     .. ((screen == 'browse' and not browse_done) and '+' or '')
   local label_w = measure('medium', label)
-  local center_x = F.is_sub()
-    and (C.BACK_W + (W - C.BACK_W) / 2) or (W / 2)
+  local center_x = W / 2
   local label_x = math.floor(center_x - label_w / 2)
   local strip_y = F.page_strip_y()
   local cy = F.is_sub() and (BTN_Y + math.floor(BTN_H / 2))
@@ -3943,9 +4012,8 @@ local function build_buttons()
     main_bar('browse')
   elseif screen == 'series' or screen == 'volume'
     or screen == 'preview' or screen == 'desc' then
-    -- back arrow bottom-left; pagination beside it in the same
-    -- row, action icon in the header, no info icon
-    add('Back', function() F.sub_back() end, 'back', nil, 1)
+    -- no bottom buttons: back arrow top-left in the header,
+    -- action icon top-right, pagination screen-centered below
   elseif screen == 'done' then
     add('Back', function() screen = UI.done_back or 'volume' end,
       'back', nil, 1)
@@ -3983,6 +4051,7 @@ function on_draw(c, gg)
     local htitle, hsub = current_header()
     if htitle ~= '' then draw_header(gg, htitle, hsub) end
     F.draw_header_action(gg)
+    F.draw_header_back(gg)
     if screen == 'login' then
       draw_body(gg, 'Log in with your J-Novel Club account to download the '
         .. 'prepub parts your subscription covers as EPUBs for the regular '
@@ -4276,10 +4345,9 @@ local function tap(x, y)
   -- counter + request cancel); stale replies are ignored.
   if y >= BTN_Y then
     if F.is_sub() then
-      -- bottom row: back arrow further left, pagination
-      -- centered in the space that's left
-      if x < C.BACK_W then status = nil; F.sub_back()
-      else F.page_tap(x) end
+      -- bottom row is pagination alone, screen-centered
+      -- (back arrow is top-left in the header)
+      F.page_tap(x)
       return
     end
     -- nav bar, bottom-most on main screens
@@ -4301,6 +4369,13 @@ local function tap(x, y)
   end
   if y >= PAGE_Y and not F.is_sub() then
     F.page_tap(x)
+    return
+  end
+  -- header back arrow, top-left of the title, fat target
+  if F.is_sub() and x < C.HEAD_BACK_W
+      and y < header_bottom() + 6 then
+    status = nil
+    F.sub_back()
     return
   end
   -- header action icon (follow star / download), fat target
@@ -4452,12 +4527,53 @@ local function go_back()
   return true
 end
 
+-- Rail touch-drag: finger down on the rail starts a selection,
+-- moving highlights the letter under the finger (redraw only
+-- when the letter changes -- the e-ink throttle), lifting jumps
+-- to it. A plain tap is down+up on the same letter. Pointer
+-- events carry phase = down / move / up (API 2.9+).
+F.rail_zone = function(x, y)
+  return screen == 'browse' and x >= W - 52
+    and y >= list_top() and y < list_bottom()
+end
+F.rail_drag_event = function(ev)
+  local x, y = ev.x or 0, ev.y or 0
+  if ev.phase == 'down' then
+    if F.rail_zone(x, y) and not epub_job and not UI.dl_pending then
+      UI.rail_drag = F.rail_letter_at(y)
+      refresh()
+      return true
+    end
+  elseif ev.phase == 'move' then
+    if UI.rail_drag then
+      local letter = F.rail_letter_at(y)
+      if letter ~= UI.rail_drag then
+        UI.rail_drag = letter
+        refresh()
+      end
+      return true
+    end
+  elseif ev.phase == 'up' then
+    if UI.rail_drag then
+      local letter = F.rail_letter_at(y)
+      UI.rail_drag = nil
+      status = nil
+      F.rail_tap(letter)
+      return true
+    end
+  end
+  return false
+end
+
 function on_input(c, ev)
   UI.flash = nil  -- pressed feedback ends at the next input
   local handled = true
   local ok, e = pcall(function()
     if type(ev) ~= 'table' then return end
     if ev.type == 'pointer' then
+      if F.rail_drag_event(ev) then
+        -- rail drag consumed it (incl. the lift; no tap/swipe)
+      else
       local g = ev.gesture
       -- e-reader paging: swipe left = next page, right = previous.
       -- Vertical swipes deliberately do nothing.
@@ -4469,6 +4585,7 @@ function on_input(c, ev)
         -- no-op: pages turn left/right, not up/down
       elseif ev.phase == 'up' then
         tap(ev.x or 0, ev.y or 0)
+      end
       end
     elseif ev.type == 'key' then
       if ev.phase ~= 'up' and ev.phase ~= nil then return end

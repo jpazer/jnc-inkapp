@@ -1,4 +1,4 @@
-# J-Novel Club prepub reader — Xteink Licorice InkApp (v0.4.1)
+# J-Novel Club prepub reader — Xteink Licorice InkApp (v0.4.2)
 
 Unofficial InkApp for the Xteink X4 Pro / X4 Classic on stock XTOS Licorice
 firmware. It logs into **your own** J-Novel Club account and downloads
@@ -25,6 +25,22 @@ decisions by jpazer, with on-device testing on the Xteink X4 Pro.
 
 ## What it does
 
+- v0.4.2: **feedback round.** The back arrow moves to the
+  top-left of the title on series/volume/preview/description
+  screens (title shifts right, download/star stays top-right),
+  so pagination screen-centers again in the bottom row, with
+  bigger gaps between controls for fat fingers («/» stay single
+  tight glyphs with equal glyph gaps). The Browse A-Z rail
+  shows one dot between labeled letters instead of one per
+  skipped letter, expands the letters adjacent to the current
+  one into view (at D, C and E show), bolds A on load, and
+  supports touch-drag: slide a finger along the rail and the
+  highlighted letter follows it, jumping on lift (a plain tap
+  still works). Settings gains an About footer under Log out —
+  Version / Developed by jpazer / Built in conjunction with
+  Muse (Meta AI) — replacing the longer blurb. The app icon
+  is just a bold J on white now; the firmware draws its own
+  rounded border, so the icon no longer doubles it.
 - v0.4.1: **feedback round + memory fix.** The header download/
   star icon is vertically centered with the title block, the
   back arrow moved further left, and pagination centers in the
