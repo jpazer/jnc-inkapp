@@ -53,7 +53,35 @@ __TEST = { crc32=crc32, safe_filename=safe_filename, clean_part_xhtml=clean_part
   get_desc=function() return desc_pages, desc_page, desc_back end,
   get_preview=function() return preview_pages, preview_page, preview_capped end,
   get_menu=function() return menu_part, menu_vol, menu_back end,
-  set_series=function(t,id,meta) series_title=t; series_id_current=id; series_meta=meta end,
+  set_series=function(t,id,meta)
+    series_title=t; series_id_current=id
+    -- bare strings only, like build_series_rows: no raw object kept
+    series_desc = meta and desc_of(meta) or nil
+    series_creator = meta and F.creator_string(meta) or nil
+    series_slug_current = meta and meta.slug or nil
+  end,
+  series_row=series_row, part_row=part_row, parse_events=F.parse_events,
+  header_icon_cx=F.header_icon_cx, header_icon_cy=F.header_icon_cy,
+  rail_letter_at=F.rail_letter_at, free_browse=F.free_browse,
+  reset_flags=F.reset_flags, release_other_caches=F.release_other_caches,
+  open_volume=F.open_volume, strip_volume_desc=F.strip_volume_desc,
+  draw_done=F.draw_done, draw_settings=draw_settings,
+  get_flags=function()
+    return { epub_job = epub_job ~= nil, busy = busy,
+      pending = pending ~= nil, loading = UI.loading,
+      dl_progress = UI.dl_progress ~= nil,
+      dl_pending = UI.dl_pending, browse_loading = UI.browse_loading,
+      page_pending = UI.page_pending, rail_target = UI.rail_target,
+      flash = UI.flash, follow_pending = UI.follow_pending }
+  end,
+  set_stale_download=function()
+    epub_job = { started = false }
+    UI.dl_progress = { frac = 0.5 }
+    busy, pending = nil, nil
+  end,
+  get_series_desc=function() return series_desc end,
+  get_measure_cache_n=function() return measure_cache_n end,
+  measure=measure,
   get_status=function() return status end,
   settings_layout=settings_layout, save_config=save_config,
   ask_login=ask_login, login_layout=login_layout,
@@ -101,6 +129,9 @@ __TEST = { crc32=crc32, safe_filename=safe_filename, clean_part_xhtml=clean_part
     if t.menu_back then menu_back = t.menu_back end
     if t.menu_part then menu_part = t.menu_part end
     if t.menu_vol then menu_vol = t.menu_vol end
+    if t.series_desc ~= nil then
+      series_desc = t.series_desc or nil end
+    if t.done_msg ~= nil then done_msg = t.done_msg end
   end,
   set_buttons=function(labels)
     buttons = {}
@@ -256,8 +287,12 @@ labels = [T.row_label(r) for r in vol_row.parts_rows.values()]
 assert labels == ['Part 1', 'Part 2', 'Part 3'], labels
 print("row labels OK:", labels)
 assert T.volume_number(vol_row) == 1
-assert T.creator_of(vol_row.volume) == 'Vol Author'
-assert T.cover_url_of(vol_row.volume).endswith('cover.jpg')
+assert vol_row.volume is None and vol_row.desc is None  # bare row
+assert T.creator_of(vol_row) == 'Vol Author'
+assert T.cover_url_of(vol_row).endswith('cover.jpg')
+R['https://labs.j-novel.club/app/v2/volumes/VOL-1?format=json'] = \
+    resp(json.dumps({'volume': {'id': 'VOL-1',
+        'description': 'A <great> book & more'}}))
 T.start_epub(vol_row)
 print("done:", T.get_done())
 assert T.get_screen() == 'done'
@@ -289,7 +324,7 @@ assert 'illus2' not in p2 and '<img' not in p2  # failed image removed, no remot
 assert 'cdn.j-novel' not in p2
 opf = z.read('OEBPS/content.opf').decode()
 assert 'Test Series - Volume 1' in opf and 'Vol Author' in opf and 'cover-image' in opf
-assert 'A &lt;great&gt; book &amp; more' in opf
+assert 'A book &amp; more' in opf  # desc fetched on download, HTML stripped
 assert 'part_3' not in opf
 st = T.get_done()
 assert st == ('Volume 1 saved to Downloads\nParts 1-2 of 3 · '
@@ -1133,7 +1168,7 @@ for vid, n in (('VOL-A', 8), ('VOL-B', 2)):
              'title': 'Ascendance of a Bookworm: Part %d' % i,
              'launch': '2025-11-01T00:00:00Z', 'preview': True}
             for i in range(1, n + 1)]}))
-T.open_series('SER-NAV', nav_agg['series']['title'], 'home', None, True)
+T.open_series('SER-NAV', nav_agg['series']['title'], 'home', True)
 srows, spage = T.get_series()
 srows = list(srows.values())
 assert [r.kind for r in srows] == ['vol', 'vol'], [r.kind for r in srows]
@@ -1221,7 +1256,7 @@ assert any(t.endswith('/12') or '/1' in t for t in texts), texts[-6:]
 # rail: every other letter down the right edge, dots between
 rail = [t for (x, y, t) in rec['texts'] if x > 420 and len(t) == 1]
 # current section A is bold = double-struck, so it draws twice
-assert rail == ['A', 'A'] + list('CEGIKMOQSUWY'), rail
+assert rail == ['A', 'A'] + list('DGJMPSVYZ'), rail
 # jump to Z: lands on a page containing a Z title
 assert T.browse_jump('Z') is True
 gg, rec = mock_gg(); G.on_draw(None, gg)
@@ -1437,7 +1472,7 @@ assert [i.title for i in T.get_home()[0].values()] == ['Beta']
 print("tab-switch loading skeleton OK")
 # series open: skeleton until aggregate lands
 lua.execute("DEFER = true")
-T.open_series('SER-NAV', nav_agg['series']['title'], 'home', None, True)
+T.open_series('SER-NAV', nav_agg['series']['title'], 'home', True)
 assert T.get_screen() == 'series' and T.get_loading() == 'series'
 gg, rec = mock_gg(); G.on_draw(None, gg)
 texts = [t for (x, y, t) in rec['texts']]
@@ -1615,7 +1650,7 @@ T.set_series('Test Series', 'SER-1', agg.series)
 T.set_state(lua.table(screen='desc', status=''))
 gg, rec = mock_gg(); G.on_draw(None, gg)
 btns = list(T.get_buttons().values())
-assert btns[0][1] == 'Back' and btns[0].x == 0 and btns[0].w == 160, \
+assert btns[0][1] == 'Back' and btns[0].x == 0 and btns[0].w == 88, \
     [(b[1], b.x, b.w) for b in btns]
 T.set_state(lua.table(screen='preview', status=''))
 gg, rec = mock_gg(); G.on_draw(None, gg)
@@ -1690,7 +1725,7 @@ T.set_state(lua.table(screen='home', status='Some error happened',
 T.UI.status_seen = None
 gg, rec = mock_gg(); G.on_draw(None, gg)
 calls = list(G.AFTER_CALLS.values())
-assert len(calls) == 1 and calls[0].ms == 5000, calls
+assert len(calls) == 1 and calls[0].ms == 15000, calls
 calls[0].cb()
 assert T.get_status() is None
 print("status auto-clear OK")
@@ -1784,12 +1819,14 @@ T.set_state(lua.table(screen='home', status='', home_mode='follows',
                       home_items=series_items(30), home_page=2))
 L = T.page_layout()
 assert L.label == '2/5'
+# glyph gaps equal: <<-to-< == <-to-numbers, mirrored right;
+# << itself is one tight glyph (chevron centers 8px apart)
 assert L.label_x - (L.prev_cx + 5) == 16, L.label_x - L.prev_cx
-assert (L.prev_cx - 5) - (L.jump_prev_cx + 5) == 16
-assert (L.jump_prev_cx - 5) - (L.jump_prev_outer_cx + 5) == 16
+assert (L.prev_cx - 5) - (L.jump_prev_cx + 9) == 16
+assert L.jump_prev_inner_cx - L.jump_prev_outer_cx == 8
 assert (L.next_cx - 5) - (L.label_x + L.label_w) == 16
-assert (L.jump_next_cx - 5) - (L.next_cx + 5) == 16
-assert (L.jump_next_outer_cx - 5) - (L.jump_next_cx + 5) == 16
+assert (L.jump_next_cx - 9) - (L.next_cx + 5) == 16
+assert L.jump_next_outer_cx - L.jump_next_inner_cx == 8
 assert abs((L.prev_cx + L.next_cx) - 480) <= 1  # symmetric
 gg, rec = mock_gg(); G.on_draw(None, gg)
 lab = [(x, y, t, lh) for (x, y, t), lh in zip(rec['texts'], rec['text_lh'])
@@ -1798,7 +1835,7 @@ assert lab and lab[0][3] == 28, lab  # medium font, was small (22)
 chev = [sh for sh in rec['shapes'] if sh[0] == 'line' and 674 < sh[2] < 716]
 assert len(chev) == 12 and all(sh[5].line_width == 2 for sh in chev), chev
 # fat zones: taps well away from the thin glyphs still page
-T.tap(L.prev_cx - 14, 690)
+T.tap(L.prev_cx, 690)
 assert '1/5' in [t for (x, y, t) in
                  (lambda r: r['texts'])(mock_gg()[1])] or True
 gg, rec = mock_gg(); G.on_draw(None, gg)
@@ -1846,8 +1883,8 @@ T.set_state(lua.table(screen='volume', status='', current_vol=rows[1],
                       volume_page=1))
 gg, rec = mock_gg(); G.on_draw(None, gg)
 lines = [sh[1:5] for sh in rec['shapes'] if sh[0] == 'line']
-assert (436, 27, 436, 50) in lines, lines  # download shaft, header
-assert (94, 754, 66, 754) in lines, lines  # back arrow bottom-left
+assert (436, 41, 436, 64) in lines, lines  # download shaft, centered on title block
+assert (58, 754, 30, 754) in lines, lines  # back arrow further left
 assert button_icons() == ['back']
 lua.execute("FILES = {}")
 R['https://labs.j-novel.club/embed/v2/PRT-1/data.xhtml'] = resp(part1)
@@ -1865,13 +1902,13 @@ T.set_state(lua.table(screen='preview', status='', menu_part=prow1,
                       preview_page=1))
 gg, rec = mock_gg(); G.on_draw(None, gg)
 lines = [sh[1:5] for sh in rec['shapes'] if sh[0] == 'line']
-assert (436, 27, 436, 50) in lines, lines
+assert (436, 41, 436, 64) in lines, lines
 assert any(t == '1/1' and y >= 716 for (x, y, t) in rec['texts']), rec['texts']
 lua.execute("DEFER = true; FILES = {}")
 T.tap(436, 43)  # header download; progress circle replaces it
 assert T.get_screen() == 'volume' and T.UI.dl_progress is not None
 gg, rec = mock_gg(); G.on_draw(None, gg)
-assert any(sh[0] == 'circle' and sh[1] == 436 and sh[2] == 43
+assert any(sh[0] == 'circle' and sh[1] == 436 and sh[2] == 57
            and sh[3] == 14 for sh in rec['shapes']), rec['shapes']
 flush_deferred(); lua.execute("DEFER = false")
 assert T.get_screen() == 'done'
@@ -1926,15 +1963,15 @@ T.set_state(lua.table(screen='browse', status='', browse_items=catalog,
                       browse_page=1, browse_done=True))
 entries = list(T.rail_entries().values())
 assert [e.letter for e in entries] == list('ABCDEFGHIJKLMNOPQRSTUVWXYZ')
-assert [e.label for e in entries if e.label] == list('ACEGIKMOQSUWY')
+assert [e.label for e in entries if e.label] == list('ADGJMPSVYZ')
 assert entries[0].current is True  # A section at top of page 1
 gg, rec = mock_gg(); G.on_draw(None, gg)
 rail_texts = [(t, lh) for (x, y, t), lh in zip(rec['texts'], rec['text_lh'])
               if x > 420 and len(t) == 1]
-assert [t for t, lh in rail_texts] == ['A', 'A'] + list('CEGIKMOQSUWY')
+assert [t for t, lh in rail_texts] == ['A', 'A'] + list('DGJMPSVYZ')
 assert rail_texts[0][1] == 28 and rail_texts[2][1] == 22  # bold = bigger
 dots = [sh for sh in rec['shapes'] if sh[0] == 'circle' and sh[1] > 420 and sh[2] < 716]
-assert len(dots) == 13 and all(sh[3] == 3 for sh in dots), dots
+assert len(dots) == 16 and all(sh[3] == 3 for sh in dots), dots
 assert not any(sh[0] == 'circle' and sh[3] == 13 for sh in rec['shapes'])
 dividers = [sh for sh in rec['shapes'] if sh[0] == 'line'
             and sh[1] == 24 and sh[2] == sh[4] and sh[2] > 130]
@@ -1981,9 +2018,7 @@ texts = [t for (x, y, t) in rec['texts']]
 assert not any('title' in t for t in texts), texts[:6]  # skeleton
 assert len([r for r in rec['rects'] if r[1] > 120]) >= 5
 rail_z = [t for (x, y, t) in rec['texts'] if x > 420 and t == 'Z']
-assert rail_z == []  # Z is a dot, bold while loading
-dots = [sh for sh in rec['shapes'] if sh[0] == 'circle' and sh[1] > 420 and sh[2] < 716]
-assert any(sh[3] == 6 and sh[2] == entries[25].cy for sh in dots), dots
+assert rail_z == ['Z', 'Z']  # Z labeled at the end, bold while loading
 for call in list(G.AFTER2.values()):
     call.cb()
 lua.execute("ctx.after = nil; AFTER2 = {}")
@@ -2008,20 +2043,27 @@ T.set_state(lua.table(screen='browse', status='', browse_items=big,
 lua.execute("""
 table.sort(__TEST.get_browse(), function(a, b)
   return a.title:lower() < b.title:lower() end)
-for _, r in ipairs(__TEST.get_browse()) do r._sort = r.title:lower() end
 """)
 T.UI.metrics_computed = 0
 gg, rec = mock_gg(); G.on_draw(None, gg)
 first_computed = T.UI.metrics_computed
-assert 0 < first_computed <= 400, first_computed
+# 400 transient heights + one page of retained metrics; the
+# retained caches stay bounded (memory), starts is one entry
+assert 400 < first_computed <= 412, first_computed
+assert T.UI.metrics_cache_n <= 40, T.UI.metrics_cache_n
+assert T.UI.starts_cache_n == 1
+assert all(r._metrics is None and r._sort is None
+           for r in big.values())
+before = T.UI.metrics_computed
 gg, rec = mock_gg(); G.on_draw(None, gg)
-assert T.UI.metrics_computed == first_computed  # redraw: no re-wrap
+assert T.UI.metrics_computed - before <= 12  # redraw: page only
+before = T.UI.metrics_computed
 T.page_step(1)
 gg, rec = mock_gg(); G.on_draw(None, gg)
-assert T.UI.metrics_computed == first_computed  # page turn: cached
+assert T.UI.metrics_computed - before <= 12  # page turn: page only
 assert T.get_browse()[1] == 2
-print("browse layout cache OK: first draw wrapped", first_computed,
-      "rows, page turn wrapped 0")
+print("browse layout cache OK: first draw computed", first_computed,
+      "heights, retained metrics", T.UI.metrics_cache_n)
 import time
 def timed_draws(n=5):
     t0 = time.perf_counter()
@@ -2030,9 +2072,8 @@ def timed_draws(n=5):
     return (time.perf_counter() - t0) / n * 1000
 cached_ms = timed_draws()
 def bust_cache():
-    lua.execute("__TEST.UI.starts_cache = {}; __TEST.UI.starts_cache_n = 0")
-    for r in big.values():
-        r._metrics = None
+    lua.execute("__TEST.UI.starts_cache = nil; __TEST.UI.starts_cache_n = 0;"
+                "__TEST.UI.metrics_cache = nil; __TEST.UI.metrics_cache_n = 0")
 bust_cache()
 uncached_ms = timed_draws()  # first of these re-wraps; avg still shows cost
 print("browse draw timing: cached %.2f ms, cache-busted %.2f ms"
@@ -2050,17 +2091,23 @@ L = T.page_layout()
 T.tap(L.next_cx, 690)
 assert T.get_browse()[1] == 1  # turn deferred behind feedback frame
 assert T.UI.flash is not None and T.UI.flash.dir == 1
+assert T.UI.flash.kind == 'next'
 gg, rec = mock_gg(); G.on_draw(None, gg)
-assert any(r[1] >= 674 and r[2] > 30 for r in rec['rects']), rec['rects']
+# no box around the page numbers (or anywhere in the strip)
+assert not any(r[1] >= 674 and r[2] > 30 for r in rec['rects']), rec['rects']
 thick = [sh for sh in rec['shapes'] if sh[0] == 'line'
          and 674 < sh[2] < 716 and sh[5].line_width == 4]
-assert thick, rec['shapes']  # pressed-side chevrons thickened
+# only the tapped single > thickens: its 2 lines, not >>
+assert len(thick) == 2, thick
 calls = list(G.AFTER2.values())
 assert calls and calls[0].ms == 60, [(c.ms) for c in calls]
-calls[0].cb()  # land the turn
+assert any(c.ms == 1000 for c in calls), [(c.ms) for c in calls]
+calls[0].cb()  # land the turn; pressed state still showing
 assert T.get_browse()[1] == 2
+assert T.UI.flash is not None
 for call in calls[1:]:
-    call.cb()  # flash clear timer
+    if call.ms == 1000:
+        call.cb()  # ~1s: pressed state goes away
 assert T.UI.flash is None
 lua.execute("ctx.after = nil; AFTER2 = {}")
 print("browse page-turn feedback frame OK")
@@ -2101,7 +2148,7 @@ T.set_state(lua.table(screen='browse', status='', browse_items=catalog,
                       browse_page=1, browse_done=True,
                       followed_state='known'))
 lua.execute("DEFER = true")
-T.open_series('SER-NAV', nav_agg['series']['title'], 'browse', None, True)
+T.open_series('SER-NAV', nav_agg['series']['title'], 'browse', True)
 assert T.get_screen() == 'series' and T.get_loading() == 'series'
 T.tap(80, 754)  # back arrow, mid-load
 assert T.get_screen() == 'browse', T.get_screen()
@@ -2109,7 +2156,8 @@ flush_deferred()
 lua.execute("DEFER = false")
 assert T.get_screen() == 'browse'
 print("back mid-load OK")
-# Browse background catalog load: switch away, resume on return
+# Browse catalog load: switching away FREES the catalog (memory);
+# returning reloads it from the start
 fresh50 = lua.table_from([lua.table(id='B%d' % i,
     title=chr(65 + i % 26) + 'rowse %02d' % i, sub='author')
     for i in range(50)])
@@ -2124,15 +2172,18 @@ R['https://labs.j-novel.club/app/v2/series?limit=50&skip=50&format=json'] = \
 lua.execute("DEFER = true")
 T.open_browse()
 assert T.UI.browse_loading is True  # chunk in flight
-press('Follows')  # supersedes the chunk request
-assert T.UI.browse_loading is None  # cleaned up, resumable
+press('Follows')  # supersedes the chunk request, frees catalog
+assert T.UI.browse_loading is None  # cleaned up, not stuck
+assert len(list(T.get_browse()[0].values())) == 0  # catalog freed
 flush_deferred()
 lua.execute("DEFER = false")
-press('Browse')  # resumes the catalog load from skip=50
+R['https://labs.j-novel.club/app/v2/series?limit=50&skip=0&format=json'] = \
+    resp(series_json(['Zulu %02d' % i for i in range(20)], True))
+press('Browse')  # reloads the catalog from skip=0
 bitems, bpage, bdone = T.get_browse()
-assert len(list(bitems.values())) == 70 and bdone is True, \
+assert len(list(bitems.values())) == 20 and bdone is True, \
     (len(list(bitems.values())), bdone)
-print("browse background load resume OK")
+print("browse catalog freed on leave, reloads on return OK")
 # EPUB download still blocks taps (file safety), with a clear message
 T.set_series('Test Series', 'SER-1', agg.series)
 T.set_state(lua.table(screen='volume', status='', current_vol=rows[1],
@@ -2172,22 +2223,27 @@ for body in ('[]', '{}', '{"series":[]}',
     assert 'Nothing here yet.' in texts, (body, texts)
 print("empty search shapes OK")
 
-# --- 11. settings facts each on their own line with spacing
-T.set_state(lua.table(screen='settings', status='', token='tok'))
+# --- 11. settings facts wrap within margins, spaced, maker blurb
+T.set_state(lua.table(screen='settings', status='', token='<redacted>'))
 gg, rec = mock_gg(); G.on_draw(None, gg)
-facts = [(x, y, t) for (x, y, t) in rec['texts'] if t in (
-    'EPUBs save to the Downloads folder.',
-    'Open them from your Bookshelf in the regular reader.',
-    'Logging out removes the login token.')]
-assert [t for (x, y, t) in facts] == [
-    'EPUBs save to the Downloads folder.',
-    'Open them from your Bookshelf in the regular reader.',
-    'Logging out removes the login token.'], rec['texts']
-ys = [y for (x, y, t) in facts]
-assert ys[1] - ys[0] > 22 and ys[2] - ys[1] > 22, ys  # spacing
+body = [(x, y, t) for (x, y, t) in rec['texts'] if y > 100]
+joined = ' '.join(t for (x, y, t) in body)
+for fact in ('EPUBs save to the Downloads folder.',
+             'Open them from your Bookshelf in the regular reader.',
+             'Logging out removes the login token.',
+             'Built in conjunction with Muse (Meta AI) using '
+             'AI pair-programming; design, testing, and product '
+             'decisions by jpazer.'):
+    assert fact in joined, (fact, joined)
+for (x, y, t) in body:  # nothing clips at the right edge
+    assert x >= 24 and x + len(t) * 9 <= 456, (x, y, t)
+ys = [y for (x, y, t) in body if t != 'Log out']
+assert all(b - a >= 30 for a, b in zip(ys, ys[1:])), ys  # spacing
 logout_y = [y for (x, y, t) in rec['texts'] if t == 'Log out']
-assert logout_y and logout_y[0] > ys[2] + 22, (logout_y, ys)
-print("settings lines OK:", ys)
+assert logout_y and logout_y[0] > ys[-1] + 22, (logout_y, ys)
+L = T.settings_layout()
+assert L.logout.y + L.logout.h <= 674
+print("settings wrap/spacing/blurb OK:", ys)
 
 # --- 12. icon: 96x96, light background, single rounded border
 from PIL import Image
@@ -2205,7 +2261,7 @@ print("icon OK: 96x96 light, dark px", dark)
 
 # manifest version
 manifest = json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))
-assert manifest['version'] == '0.4.0', manifest
+assert manifest['version'] == '0.4.1', manifest
 
 
 
@@ -2213,7 +2269,7 @@ assert manifest['version'] == '0.4.0', manifest
 # star tap while the series aggregate is loading: toggle lands,
 # then the aggregate reloads so volumes still arrive
 lua.execute("DEFER = true")
-T.open_series('SER-NAV', nav_agg['series']['title'], 'home', None, False)
+T.open_series('SER-NAV', nav_agg['series']['title'], 'home', False)
 assert T.get_loading() == 'series'
 R['https://labs.j-novel.club/app/v2/me/follow/SER-NAV'] = resp('{}')
 T.tap(436, 43)  # header star, supersedes aggregate
@@ -2263,5 +2319,384 @@ skel_div = [sh for sh in rec['shapes'] if sh[0] == 'line'
 assert skel_div and all(sh[3] == 412 for sh in skel_div), skel_div
 T.UI.loading = None
 print("browse skeleton divider OK")
+
+# ================= v0.4.1 =================
+lua.execute("ctx.after = nil; DEFER = false")
+T.UI.flash = None; T.UI.rail_target = None; T.UI.loading = None
+T.set_state(lua.table(status='', followed_state='known'))
+
+def row_keys(r):
+    return set(dict(r.items()).keys())
+
+def retained_bytes(r):
+    return sum(len(str(v)) for v in dict(r.items()).values()
+               if isinstance(v, str))
+
+# --- 1. header icon centered on title block; back further left;
+# pagination centered in the space that's left
+T.set_series('Short', 'SER-1', None)
+T.set_state(lua.table(screen='series', status='', series_rows=many_rows(30),
+                      series_page=1, series_following=True))
+assert T.header_icon_cy() == 43, T.header_icon_cy()  # 1 line, no sub
+T.set_series('Ascendance of a Bookworm Part 5 Volume 1 Extra Long',
+             'SER-1', None)
+assert T.header_icon_cy() == 62, T.header_icon_cy()  # 2 title lines
+T.set_series('Test Series', 'SER-1', agg.series)
+T.set_state(lua.table(screen='volume', status='', current_vol=rows[1],
+                      volume_page=1))
+assert T.header_icon_cy() == 57, T.header_icon_cy()  # title + subtitle
+L = T.page_layout()
+assert L.center_x == 284, L.center_x  # (88 + 480) / 2
+assert abs((L.label_x + L.label_w / 2) - 284) <= 1, (L.label_x, L.label_w)
+gg, rec = mock_gg(); G.on_draw(None, gg)
+assert (58, 754, 30, 754) in [sh[1:5] for sh in rec['shapes']
+                              if sh[0] == 'line']  # back cx=44
+btns = list(T.get_buttons().values())
+assert btns[0].x == 0 and btns[0].w == 88
+T.set_state(lua.table(screen='home', status='', home_mode='follows',
+                      home_items=series_items(30), home_page=2))
+assert T.page_layout().center_x == 240  # main tabs: full width
+print("header center / back left / pagination remaining-space OK")
+
+# --- 2+3. pressed state: tapped control only, no box, clears ~1s;
+# tight double glyphs with equal glyph gaps (also on sub-screens)
+lua.execute("""
+AFTER3 = {}
+ctx.after = function(self, ms, cb)
+  AFTER3[#AFTER3 + 1] = {ms = ms, cb = cb}
+end
+""")
+L = T.page_layout()
+T.tap(L.next_cx, 690)
+assert T.UI.flash.kind == 'next'
+gg, rec = mock_gg(); G.on_draw(None, gg)
+assert not any(r[1] >= 674 and r[2] > 30 for r in rec['rects']), rec['rects']
+thick = [sh for sh in rec['shapes'] if sh[0] == 'line'
+         and 674 < sh[2] < 716 and sh[5].line_width == 4]
+assert len(thick) == 2, thick  # only the single > , not >>
+timers = [c for c in G.AFTER3.values() if c.ms == 1000]
+assert timers, [c.ms for c in G.AFTER3.values()]
+timers[-1].cb()
+assert T.UI.flash is None  # gone after ~1s
+L = T.page_layout()
+T.tap(L.jump_prev_cx, 690)  # the << glyph
+assert T.UI.flash.kind == 'jump_prev'
+gg, rec = mock_gg(); G.on_draw(None, gg)
+thick = [sh for sh in rec['shapes'] if sh[0] == 'line'
+         and 674 < sh[2] < 716 and sh[5].line_width == 4]
+assert len(thick) == 4, thick  # both chevrons of <<, nothing else
+assert not any(r[1] >= 674 and r[2] > 30 for r in rec['rects'])
+lua.execute("ctx.after = nil; AFTER3 = {}")
+T.UI.flash = None
+# sub-screen geometry mirrors the same equal glyph gaps
+T.set_state(lua.table(screen='series', status='', series_rows=many_rows(30),
+                      series_page=2))
+L = T.page_layout()
+assert (L.prev_cx - 5) - (L.jump_prev_cx + 9) == \
+    L.label_x - (L.prev_cx + 5) == 16
+assert (L.jump_next_cx - 9) - (L.next_cx + 5) == \
+    (L.next_cx - 5) - (L.label_x + L.label_w) == 16
+assert L.jump_prev_inner_cx - L.jump_prev_outer_cx == 8
+print("pressed state no-box/1s + tight glyph gaps OK")
+
+# --- 4. star flips optimistically, reverts on failure/supersede
+T.set_series('Test Series', 'SER-1', agg.series)
+T.set_state(lua.table(screen='series', status='', series_following=False,
+                      series_rows=rows, series_page=1))
+R[follow_url] = resp('{}')
+lua.execute("DEFER = true")
+T.toggle_follow()
+assert T.get_following()[0] is True  # flipped while processing
+assert T.header_action() == 'star_filled'
+assert T.get_flags().follow_pending == 'SER-1'
+T.toggle_follow()  # double-tap while processing: ignored
+flush_deferred(); lua.execute("DEFER = false")
+assert T.get_following()[0] is True
+assert T.get_flags().follow_pending is None
+R[follow_url] = resp('boom', status=500)
+lua.execute("DEFER = true")
+T.toggle_follow()
+assert T.get_following()[0] is False  # optimistic unfollow
+flush_deferred(); lua.execute("DEFER = false")
+assert T.get_following()[0] is True  # reverted on failure
+assert 'Unfollow failed' in T.get_status(), T.get_status()
+R[follow_url] = resp('{}')
+lua.execute("DEFER = true")
+T.toggle_follow()
+assert T.get_following()[0] is False
+T.load_recent(0)  # navigation supersedes the toggle request
+assert T.get_following()[0] is True  # reverted on supersede
+flush_deferred(); lua.execute("DEFER = false")
+print("optimistic star flip/revert OK")
+
+# --- 5. Recent fresh open falls back to previous day when empty;
+# stepper shows that date and can step forward to the empty day
+R[ev_day_url('2025-12-20')] = resp(ev_json([]))
+R[ev_day_url('2025-12-19')] = resp(ev_json([]))
+R[ev_day_url('2025-12-18')] = resp(ev_json([
+    {'details': 'Prepub Publishing', 'launch': '2025-12-18T15:00:00Z',
+     'name': 'Beta: Volume 3 Part 5',
+     'serie': {'id': 'SER-B', 'title': 'Beta', 'type': 'NOVEL'}}]))
+# mock clock is 00:00 UTC, so the default day is Fri Dec 19 (empty):
+# fresh open lands on Thu Dec 18
+press('Recent')
+assert T.get_recent_offset() == -2, T.get_recent_offset()
+assert [i.title for i in T.get_home()[0].values()] == ['Beta']
+gg, rec = mock_gg(); G.on_draw(None, gg)
+assert 'Thu Dec 18' in [t for (x, y, t) in rec['texts']]
+strip_y = T.header_bottom() + 23
+T.tap(420, strip_y)  # step forward to the empty default day: stays
+assert T.get_recent_offset() == -1
+assert list(T.get_home()[0].values()) == []
+assert 'No prepub releases on Fri Dec 19' in T.get_status()
+T.tap(60, strip_y)  # and back to the releases
+assert T.get_recent_offset() == -2
+assert [i.title for i in T.get_home()[0].values()] == ['Beta']
+# explicit load of an empty day never falls back
+T.load_recent(0)
+assert T.get_recent_offset() == 0
+assert 'No prepub releases on Sat Dec 20' in T.get_status()
+print("recent previous-day fallback OK")
+
+# --- 6. Browse rail: A D G J M P S V Y Z, dots, end space, bold
+T.set_state(lua.table(screen='browse', status='', browse_items=catalog,
+                      browse_page=1, browse_done=True))
+entries = list(T.rail_entries().values())
+assert [e.label for e in entries if e.label] == list('ADGJMPSVYZ')
+assert [e.letter for e in entries if not e.label] == list('BCEFHIKLNOQRTUWX')
+assert entries[0].cy >= T.list_top() + 20, entries[0].cy
+assert entries[-1].cy <= T.list_bottom() - 20, entries[-1].cy
+for e in entries:  # every slot, dot or letter, taps to its letter
+    assert T.rail_letter_at(e.cy) == e.letter, e.letter
+assert entries[0].current is True
+gg, rec = mock_gg(); G.on_draw(None, gg)
+rail_texts = [(t, lh) for (x, y, t), lh in zip(rec['texts'], rec['text_lh'])
+              if x > 420 and len(t) == 1]
+assert [t for t, lh in rail_texts] == ['A', 'A'] + list('DGJMPSVYZ')
+assert rail_texts[0][1] == 28  # current letter bold
+dots = [sh for sh in rec['shapes']
+        if sh[0] == 'circle' and sh[1] > 420 and sh[2] < 716]
+assert len(dots) == 16 and all(sh[3] == 3 for sh in dots), dots
+# current section a skipped letter: bold dot; Z is a bold letter
+T.set_state(lua.table(screen='browse', status='', browse_items=b_first,
+                      browse_page=1, browse_done=True))
+entries = list(T.rail_entries().values())
+assert entries[1].letter == 'B' and entries[1].current is True
+gg, rec = mock_gg(); G.on_draw(None, gg)
+bold_dots = [sh for sh in rec['shapes'] if sh[0] == 'circle'
+             and sh[1] > 420 and sh[2] < 716 and sh[3] == 6]
+assert len(bold_dots) == 1 and bold_dots[0][2] == entries[1].cy
+print("rail letters/dots/padding/bold OK")
+
+# --- 7. MEMORY: bare rows at parse time, retained-field counts
+big_desc = 'lorem ipsum dolor sit amet ' * 80  # ~2.2 KB
+sr = lua.eval("""{id='SER-M', slug='mem-series', legacyId='leg1',
+  title='Memory Series', type='NOVEL', following=true,
+  description=%r, synopsis=%r,
+  creators={{name='Author M', role='AUTHOR'}},
+  latestPart={title='Memory Series: Volume 2 Part 3',
+              launch='2025-12-19T00:00:00Z'},
+  cover={coverUrl='https://cdn.example/cover.jpg'}}""" % (big_desc, big_desc))
+r = T.series_row(sr)
+assert row_keys(r) <= {'id', 'slug', 'title', 'sub', 'update_sub',
+                       'following', 'read'}, row_keys(r)
+assert r.desc is None and retained_bytes(r) < 200, retained_bytes(r)
+r2 = T.series_row(sr, True)  # matching rows keep legacy/author only
+assert r2.legacy_id == 'leg1' and r2.author_sub == 'Author M'
+assert r2.desc is None and retained_bytes(r2) < 250
+# memory simulation: 400 catalog rows carrying 2.2 KB descriptions
+# retain only bare fields (well under 100 KB of strings total)
+total = 0
+for i in range(400):
+    row = T.series_row(lua.table(
+        id='M%d' % i, slug='m%d' % i, title='Series %03d' % i,
+        type='NOVEL', description=big_desc,
+        creators=lua.table_from([lua.table(name='Author', role='AUTHOR')])))
+    assert row.desc is None
+    total += retained_bytes(row)
+assert total < 100000, total
+print("bare series rows OK: 400 rows retain", total, "string bytes")
+# volume/part rows: no raw object, no description
+agg_mem = _to_lua({'series': {'id': 'SER-M', 'title': 'Memory Series',
+                              'type': 'NOVEL', 'description': big_desc},
+  'volumes': [{'volume': {'id': 'VOL-M', 'title': 'Memory Series Volume 1',
+      'totalParts': 2, 'publishing': '2026-06-20T00:00:00Z',
+      'description': big_desc,
+      'creators': [{'name': 'Author M', 'role': 'AUTHOR'}],
+      'cover': {'coverUrl': 'https://cdn.example/c.jpg'}},
+    'parts': [{'id': 'PRT-M1', 'title': 'Memory Series: Volume 1 Part 1',
+               'launch': '2025-11-01T00:00:00Z', 'preview': True,
+               'description': big_desc}]}]})
+mrows = T.build_series_rows(agg_mem, 'SER-M')
+vrow = mrows[1]
+assert vrow.volume is None and vrow.desc is None
+assert row_keys(vrow) <= {'kind', 'title', 'sub', 'read', 'volume_id',
+    'series_id', 'total_parts', 'loaded', 'parts_rows', 'publishing',
+    'owned', 'creator', 'cover_url', 'vol_num'}, row_keys(vrow)
+prow_m = list(vrow.parts_rows.values())[0]
+assert prow_m.desc is None and retained_bytes(prow_m) < 200
+assert T.get_series_desc() == big_desc.strip()  # open series only
+# events rows (Recent): no desc/what/part_id/legacy retained
+evs = T.parse_events(_to_lua({'events': [{'details': 'Prepub Publishing',
+  'launch': '2025-12-19T15:00:00Z', 'name': 'Memory: Volume 1 Part 1',
+  'serie': {'id': 'SER-M', 'title': 'Memory', 'type': 'NOVEL',
+            'description': big_desc},
+  'part': {'id': 'PRT-M1', 'title': 'Memory: Volume 1 Part 1'}}]}))
+erow = list(evs.values())[0]
+assert erow.desc is None and erow.what is None and erow.part_id is None
+assert erow.legacy_id is None and retained_bytes(erow) < 200
+print("bare volume/part/event rows OK")
+
+# descriptions load only on the page that shows them
+agg_nodesc = {'series': {'id': 'SER-D', 'title': 'Desc Series',
+                         'type': 'NOVEL'},
+              'volumes': [{'volume': {'id': 'VOL-D', 'totalParts': 1,
+                                      'title': 'Desc Series Volume 1',
+                                      'publishing': '2026-06-20T00:00:00Z'},
+                           'parts': [{'id': 'PRT-D1', 'preview': True,
+                                      'title': 'Desc Series: Volume 1 Part 1',
+                                      'launch': '2025-11-01T00:00:00Z'}]}]}
+R['https://labs.j-novel.club/app/v2/series/SER-D/aggregate?format=json'] = \
+    resp(json.dumps(agg_nodesc))
+R['https://labs.j-novel.club/app/v2/series/SER-D?format=json'] = \
+    resp(json.dumps({'series': {'id': 'SER-D', 'slug': 'desc-series',
+        'description': 'Series detail description.'}}))
+R['https://labs.j-novel.club/app/v2/volumes/VOL-D?format=json'] = \
+    resp(json.dumps({'volume': {'id': 'VOL-D',
+        'description': 'Volume detail description.'}}))
+R['https://labs.j-novel.club/app/v2/parts/PRT-D1?format=json'] = \
+    resp(json.dumps({'part': {'id': 'PRT-D1',
+        'description': 'Part detail description.'}}))
+R['https://labs.j-novel.club/embed/v2/PRT-D1/data.xhtml'] = resp(part1)
+T.open_series('SER-D', 'Desc Series', 'home', False)
+assert T.current_desc() == 'Series detail description.', T.current_desc()
+tap_row(1)  # volume: description fetched on the volume page
+assert T.get_screen() == 'volume'
+assert T.current_desc() == 'Volume detail description.', T.current_desc()
+tap_row(1)  # part preview: part description fetched on preview page
+assert T.get_screen() == 'preview', (T.get_screen(), T.get_status())
+gg, rec = mock_gg(); G.on_draw(None, gg)
+assert 'Part detail description.' in ' '.join(
+    t for (x, y, t) in rec['texts']), rec['texts'][:6]
+press('Back'); assert T.get_screen() == 'volume'
+press('Back'); assert T.get_screen() == 'series'
+assert T.current_desc() == 'Series detail description.'
+press('Back')  # leaving the series frees rows + description
+assert T.get_series_desc() is None
+assert len(list(T.get_series()[0].values())) == 0
+print("description-on-page-open + freed on leave OK")
+
+# preview/download release other caches before loading
+T.set_state(lua.table(screen='volume', status='', current_vol=rows[1],
+                      volume_page=1, browse_items=catalog,
+                      search_items=series_items(10),
+                      home_items=series_items(10)))
+prow1.desc_tried = True
+T.start_preview(prow1, rows[1], 'volume')
+assert T.get_screen() == 'preview'
+assert len(list(T.get_browse()[0].values())) == 0
+assert len(list(T.get_home()[0].values())) == 0
+press('Back')
+T.set_state(lua.table(screen='volume', status='', current_vol=rows[1],
+                      volume_page=1, browse_items=catalog,
+                      search_items=series_items(10),
+                      home_items=series_items(10)))
+lua.execute("FILES = {}")
+R['https://labs.j-novel.club/embed/v2/PRT-1/data.xhtml'] = resp(part1)
+R['https://labs.j-novel.club/embed/v2/PRT-2/data.xhtml'] = resp(part2)
+T.start_epub(rows[1])
+assert T.get_screen() == 'done', T.get_status()
+assert len(list(T.get_browse()[0].values())) == 0
+assert len(list(T.get_home()[0].values())) == 0
+print("preview/download release other caches OK")
+
+# any download/preview error resets flags; navigation always works
+lua.execute("FILES = {}")
+R['https://labs.j-novel.club/embed/v2/PRT-2/data.xhtml'] = \
+    resp('gone', status=403)
+T.set_state(lua.table(screen='volume', status='', current_vol=rows[1],
+                      volume_page=1, series_rows=rows, series_page=1))
+T.start_epub(rows[1])
+flags = T.get_flags()
+assert not flags.epub_job and not flags.dl_progress \
+    and not flags.dl_pending and flags.busy is None \
+    and not flags.pending and flags.loading is None, flags
+assert 'Nothing was saved' in T.get_status()
+T.tap(44, 754)  # back still works after the failed download
+assert T.get_screen() == 'series', T.get_screen()
+R['https://labs.j-novel.club/embed/v2/PRT-1/data.xhtml'] = \
+    resp('nope', status=403)
+prow1.desc_tried = True
+T.set_state(lua.table(screen='volume', status='', current_vol=rows[1],
+                      volume_page=1))
+T.start_preview(prow1, rows[1], 'volume')
+flags = T.get_flags()
+assert T.get_screen() == 'volume'
+assert flags.loading is None and flags.busy is None \
+    and not flags.dl_pending and not flags.epub_job, flags
+assert 'Preview failed' in T.get_status()
+T.tap(44, 754)
+assert T.get_screen() == 'series'
+# stale in-progress flag (the on-device stuck navigation): tap recovers
+T.set_state(lua.table(screen='volume', status='', current_vol=rows[1],
+                      volume_page=1, series_rows=rows, series_page=1))
+T.set_stale_download()
+T.tap(44, 754)
+assert T.get_screen() == 'series', T.get_screen()
+flags = T.get_flags()
+assert not flags.epub_job and not flags.dl_progress, flags
+print("error/stale flag reset + navigation OK")
+# measure cache is capped
+for i in range(600):
+    T.measure('small', 'unique string number %d' % i)
+assert T.get_measure_cache_n() <= 400, T.get_measure_cache_n()
+print("measure cache capped OK:", T.get_measure_cache_n())
+
+# --- 8. error/status stays ~15s
+lua.execute("""
+AFTER3 = {}
+ctx.after = function(self, ms, cb)
+  AFTER3[#AFTER3 + 1] = {ms = ms, cb = cb}
+end
+""")
+T.set_state(lua.table(screen='home', status='Preview failed: HTTP 403',
+                      home_mode='follows', home_items=lua.table(),
+                      home_page=1))
+T.UI.status_seen = None
+gg, rec = mock_gg(); G.on_draw(None, gg)
+calls = [c for c in G.AFTER3.values() if c.ms == 15000]
+assert len(calls) == 1, [c.ms for c in G.AFTER3.values()]
+calls[0].cb()
+assert T.get_status() is None
+lua.execute("ctx.after = nil; AFTER3 = {}")
+print("error status 15s OK")
+
+# --- 9. completion: spaced separate lines, padded Go to series
+T.set_series('Test Series', 'SER-1', agg.series)
+T.set_state(lua.table(screen='done', status='',
+                      done_msg='Volume 1 saved to Downloads\n'
+                               'Parts 1-2 of 3\n'
+                               'Exit the app to open it from your Bookshelf.'))
+gg, rec = mock_gg(); G.on_draw(None, gg)
+segs = [(x, y, t) for (x, y, t) in rec['texts']
+        if t.startswith(('Volume 1 saved', 'Parts 1-2', 'Exit the app'))]
+assert len(segs) == 3, rec['texts']
+assert segs[1][1] - segs[0][1] >= 56, segs  # spread, separate lines
+assert segs[2][1] - segs[1][1] >= 56, segs
+btns = list(T.get_buttons().values())
+assert [b[1] for b in btns] == ['Back', 'Go to series']
+assert btns[0].x == 0 and btns[0].w == 88  # back further left
+assert btns[1].x == 88 and btns[1].w == 392  # remaining space
+box = [r for r in rec['rects'] if r[1] >= 716][0]
+label_w = len('Go to series') * 11
+assert box[2] >= label_w + 56, box  # proper padding
+assert abs((box[0] + box[2] / 2) - 284) <= 1, box  # centered in remainder
+print("completion spaced lines + Go to series padding OK:", segs, box)
+
+# --- 10. settings wrap/spacing/blurb (also covered above)
+L = T.settings_layout()
+assert all(l.x + len(l.text) * 9 <= 456 for l in L.lines.values())
+assert any('jpazer' in l.text for l in L.lines.values())
+print("settings layout within margins OK")
 
 print("ALL TESTS PASSED")

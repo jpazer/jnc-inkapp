@@ -1,4 +1,4 @@
-# J-Novel Club prepub reader — Xteink Licorice InkApp (v0.4.0)
+# J-Novel Club prepub reader — Xteink Licorice InkApp (v0.4.1)
 
 Unofficial InkApp for the Xteink X4 Pro / X4 Classic on stock XTOS Licorice
 firmware. It logs into **your own** J-Novel Club account and downloads
@@ -25,6 +25,34 @@ decisions by jpazer, with on-device testing on the Xteink X4 Pro.
 
 ## What it does
 
+- v0.4.1: **feedback round + memory fix.** The header download/
+  star icon is vertically centered with the title block, the
+  back arrow moved further left, and pagination centers in the
+  space that's left. Pressed pagination highlights only the
+  tapped control (no box around the page numbers) and clears
+  after ~1 second. « / » are single tight double-chevron glyphs:
+  the «-to-‹ gap equals the ‹-to-numbers gap, mirrored on the
+  right. The follow star flips immediately while the request
+  processes and flips back if it fails. Recent opens on the
+  previous day when the current day has no releases yet (the
+  stepper shows that date; step forward for today). The Browse
+  rail skips two letters per dot with Z at the end
+  (A · · D · · G · · J · · M · · P · · S · · V · · Y Z), space at
+  both ends, dots tappable for the skipped letters, current
+  letter/dot bold. **Memory:** list tabs now hold only the bare
+  minimum per series (id/slug/title/following/latest update) —
+  descriptions load only on the series/volume/preview page that
+  shows them and are freed on leaving it, the Browse catalog and
+  layout/measure caches are freed when leaving Browse, and
+  preview/download release other caches before loading. Any
+  download/preview error resets the in-progress flags, so
+  navigation always works again (a failed download could
+  previously leave it stuck). Error/status text stays ~15
+  seconds. The completion screen spreads its text over spaced
+  lines with a properly padded Go to series button. Settings
+  facts wrap within the margins with more spacing, plus a maker
+  blurb. Note: returning to Browse now reloads the catalog
+  instead of resuming it from memory.
 - v0.4.0: **feedback round.** Paging back past page 1 (‹ tap,
   swipe right, side button) goes back on series/volume/preview/
   description screens, exactly like the back arrow (main tabs:
@@ -216,9 +244,9 @@ decisions by jpazer, with on-device testing on the Xteink X4 Pro.
 
 ## Install
 
-1. Copy `jnovel-0.4.0.xtapp` to the reader's SD card (root is fine), via USB.
+1. Copy `jnovel-0.4.1.xtapp` to the reader's SD card (root is fine), via USB.
 2. On the reader open **All Files**, choose the **All** filter (Books /
-   Images / Other hide app packages), tap `jnovel-0.4.0.xtapp`, then **Install**.
+   Images / Other hide app packages), tap `jnovel-0.4.1.xtapp`, then **Install**.
 3. Open **J-Novel Club** from the Ink App drawer. Make sure Wi-Fi is on.
 4. First run: tap **Log in**, enter your J-Novel Club email/username, then
    your password (hidden entry; tap the eye toggle on the login screen
@@ -262,9 +290,9 @@ mentioning Cloudflare means it didn't — try again, or another network).
 
 ## Source
 
-- `app/index.lua` — the whole app (single file, ~4,000 lines)
+- `app/index.lua` — the whole app (single file, ~4,500 lines)
 - `app/manifest.json`, `app/icon.png`
-- Rebuild: `python3 xtpack.py app -o jnovel-0.4.0.xtapp` using `xtpack.py`
+- Rebuild: `python3 xtpack.py app -o jnovel-0.4.1.xtapp` using `xtpack.py`
   from the touch-licorice-apps repo (needs the `cryptography` pip package).
 
 Not affiliated with J-Novel Club or Xteink. For personal use with your own

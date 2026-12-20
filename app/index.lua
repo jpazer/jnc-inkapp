@@ -66,6 +66,24 @@
 -- blocks taps so it can't be corrupted); empty search replies are
 -- a clean empty state, not "unexpected reply"; settings facts one
 -- per line; new light rounded-border icon.
+-- v0.4.1: header action icon centered on the title block, back
+-- arrow further left with pagination centered in the remaining
+-- bottom space; pressed pagination highlight is the tapped
+-- control only (no box) and clears after ~1s; « / » are single
+-- tight double-chevron glyphs with equal gaps between glyphs;
+-- follow star flips optimistically and reverts on failure;
+-- Recent opens on the previous day when today has no releases;
+-- Browse rail labels A D G J M P S V Y Z with tappable dots for
+-- the skipped letters and space at both ends. MEMORY: list rows
+-- hold only id/slug/title/following/latest-update (descriptions
+-- are fetched on the series/volume/preview page that shows them
+-- and freed on leaving it), the Browse catalog and layout/measure
+-- caches are freed when leaving Browse, preview/download release
+-- other caches first, and any download/preview/request error
+-- resets the in-progress flags so navigation always works.
+-- Error/status text stays ~15s. Completion text is spaced lines
+-- with a padded Go to series button; Settings facts wrap within
+-- the margins with more spacing and a maker blurb.
 -- v0.3.9: thin row dividers (header rule stays thick, end divider
 -- kept), followed-update matching hardened, skeleton dividers, row
 -- height truncation fix, rounder eye, 5-page full-height preview
@@ -93,8 +111,13 @@ local C = {
   LIST_GAP = 20,      -- breathing room: last row -> pagination strip
   DAY_STRIP_H = 56,   -- Recent day-selector strip height
   PAGE_LW = 2,        -- pagination chevrons: thinner than icon strokes
-  PAGE_GAP = 16,      -- equal gap: label->arrows and arrow->arrow
+  PAGE_GAP = 16,      -- equal gap between glyphs: «-to-‹ and ‹-to-label
+  PAGE_DOUBLE_DX = 8, -- « is ONE tight glyph: its chevrons sit 8px apart
   HEAD_ICON_DX = 56,  -- header width reserved for the top-right icon
+  BACK_W = 88,        -- sub-screen back zone; pagination centers after it
+  RAIL_PAD = 20,      -- Browse rail: breathing room at top and bottom
+  STATUS_MS = 15000,  -- error/status text stays ~15s (was 5s)
+  FLASH_MS = 1000,    -- pressed-state highlight clears after ~1s
 }
 local UI = { downloads = {}, downloaded_parts = {}, preview_desc = {},
   gen = 0 }  -- navigation generation: stale load replies are ignored
@@ -126,7 +149,8 @@ local series_title = ''
 local series_rows = {}    -- {kind='vol'|'part', title, sub, part_id, locked, note}
 local series_page = 1
 local series_back = 'home'
-local series_meta = nil       -- series object from aggregate, when present
+local series_creator = nil    -- bare author string from the aggregate
+local series_slug_current = nil  -- bare slug (star sync), never the raw object
 local series_id_current = nil
 local current_vol = nil       -- volume row shown on the volume screen
 local volume_page = 1
@@ -158,6 +182,55 @@ local page_step      -- forward-declared; defined with input handling
 -- crash). Lists paginate by accumulated dynamic row height, so page
 -- counts need the items and their row kind, not just a count.
 local page_count_items, page_info
+
+-- MEMORY (v0.4.1): on-device "draw ERR not enough memory" traced to
+-- retained descriptions on every list row, the whole Browse catalog
+-- plus per-row layout metrics, an unbounded measure cache, and a
+-- page-starts cache keyed by list table (which kept old lists
+-- alive). List rows now hold the bare minimum, descriptions load
+-- only on the page that shows them, and these helpers free the
+-- big caches whenever a tab/page is left or a preview/download
+-- is about to load something large.
+F.gc = function()
+  pcall(function() collectgarbage('collect') end)
+end
+
+F.clear_layout_caches = function()
+  UI.starts_cache, UI.starts_cache_n = nil, 0
+  UI.metrics_cache, UI.metrics_cache_n = nil, 0
+  if F.clear_measure_cache then F.clear_measure_cache() end
+  UI.desc_cache_text, UI.desc_cache_lines = nil, nil
+end
+
+-- Free the Browse catalog + its index/seen/layout caches. Called
+-- whenever Browse is left (tab switch, opening a series, search,
+-- preview, download): returning to Browse reloads it, which is
+-- the trade for not holding ~400 series while reading/downloading.
+F.free_browse = function()
+  local had = #browse_items > 0 or UI.browse_loading
+  browse_items, browse_seen = {}, {}
+  browse_page, browse_skip, browse_done = 1, 0, false
+  browse_post_failed = false
+  UI.browse_all, UI.browse_loading, UI.browse_letter = nil, nil, nil
+  UI.browse_index, UI.browse_index_n, UI.browse_index_items = nil, nil, nil
+  UI.rail_target = nil
+  F.clear_layout_caches()
+  if had then F.gc() end
+end
+
+-- Before a preview/download loads a part: release every cache
+-- that is not the current series/volume context. Search/Home
+-- lists reload on the way back (search term / follows_stale are
+-- kept, the rows are not).
+F.release_other_caches = function()
+  F.free_browse()
+  search_items, search_page = {}, 1
+  home_items, home_page = {}, 1
+  follows_stale = true
+  desc_pages, desc_page = {}, 1
+  F.clear_layout_caches()
+  F.gc()
+end
 
 ------------------------------------------------------------------ small helpers
 
@@ -216,8 +289,20 @@ local function font(name)
   return F and F[name] or nil
 end
 
-local measure_cache = {}
+local measure_cache, measure_cache_n = {}, 0
+F.clear_measure_cache = function()
+  measure_cache, measure_cache_n = {}, 0
+end
 local function measure(name, s)
+  -- capped: fit() measures every substring it tries, and an
+  -- unbounded cache of title/description strings was a memory sink
+  if #s > 90 then
+    local f = font(name)
+    local ok, m = false, nil
+    if f then ok, m = pcall(function() return f:measure(s) end) end
+    return (ok and type(m) == 'number') and m
+      or (#s * (name == 'small' and 9 or 11))
+  end
   local key = name .. '\1' .. s
   local w = measure_cache[key]
   if w then return w end
@@ -225,7 +310,9 @@ local function measure(name, s)
   local ok, m = false, nil
   if f then ok, m = pcall(function() return f:measure(s) end) end
   w = (ok and type(m) == 'number') and m or (#s * (name == 'small' and 9 or 11))
+  if measure_cache_n >= 400 then F.clear_measure_cache() end
   measure_cache[key] = w
+  measure_cache_n = measure_cache_n + 1
   return w
 end
 
@@ -444,20 +531,28 @@ local function request(opts, label, on_done)
         on_done({ status = code, body = body, bytes = tonumber(resp.bytes),
           rerr = resp.error or resp.err })
       end)
-      if not okh then status = 'Error: ' .. short(e, 60) end
+      if not okh then
+        -- a handler that dies (e.g. out of memory parsing) must
+        -- not leave loading/download flags stuck: reset them all
+        -- so navigation always works again
+        if F.reset_flags then F.reset_flags() end
+        status = 'Error: ' .. short(e, 60)
+        F.gc()
+      end
       refresh()
     end)
   end)
   if ok and handle then job.handle = handle end
-  if not ok then
-    if pending == job then pending, busy = nil, nil end
-    on_done(nil, 'could not ask: ' .. short(handle, 60))
-    refresh()
-  elseif not handle and herr then
+  if not ok or (not handle and herr) then
     -- firmware refused the request outright (bad url etc.): the
     -- callback will never fire, so fail now instead of hanging
     if pending == job then pending, busy = nil, nil end
-    on_done(nil, 'could not ask: ' .. short(herr, 60))
+    local okd, e = pcall(on_done, nil,
+      'could not ask: ' .. short(ok and herr or handle, 60))
+    if not okd then
+      if F.reset_flags then F.reset_flags() end
+      status = 'Error: ' .. short(e, 60)
+    end
     refresh()
   end
 end
@@ -706,8 +801,11 @@ F.read_flag = function(t)
   return false
 end
 
--- normalize one part-ish object into a row; ctx_series_id used when part lacks its own
-local function part_row(p, ctx_series_id, volume)
+-- Normalize one part-ish object into a bare row; ctx_series_id used
+-- when part lacks its own. The description is stripped at parse
+-- time (memory): it is kept only when keep_desc is set, i.e. the
+-- parts of the one volume currently open, and freed on leaving it.
+local function part_row(p, ctx_series_id, volume, keep_desc)
   if type(p) ~= 'table' then return nil end
   local part = type(p.part) == 'table' and p.part or p
   local series = (type(p.series) == 'table' and p.series)
@@ -740,9 +838,13 @@ local function part_row(p, ctx_series_id, volume)
   if not subtitle or subtitle == ptitle then
     subtitle = ptitle:match('[Pp]art%s*%d+%s*[:%-]%s*(.+)$')
   end
+  -- drop the repeated series prefix from the retained title
+  local short_title = ptitle:match('([Vv]olume%s*%d+.*)$') or ptitle
+  local read = F.read_flag(part) or F.read_flag(p)
+    or F.read_flag(volume)
   return {
     kind = 'part',
-    title = ptitle,
+    title = short_title,
     subtitle = subtitle,
     sub = table.concat(sub, ' · '),
     part_id = pid,
@@ -750,10 +852,9 @@ local function part_row(p, ctx_series_id, volume)
       or (field(part, { 'seriesId' }) and tostring(part.seriesId)),
     locked = locked,
     note = note,
-    is_preview = preview,
-    owned = owned,
-    read = F.read_flag(part) or F.read_flag(p) or F.read_flag(volume),
-    desc = desc_of(part),
+    read = read or nil,
+    desc = keep_desc and desc_of(part) or nil,
+    desc_tried = keep_desc and true or nil,
   }
 end
 
@@ -841,10 +942,11 @@ local function log_out()
   token, username = nil, nil
   save_config()
   home_items, search_items, series_rows = {}, {}, {}
-  browse_items, browse_seen, browse_skip, browse_done = {}, {}, 0, false
-  UI.browse_all, UI.browse_loading, UI.browse_letter = nil, nil, nil
-  UI.browse_index, UI.browse_index_n, UI.rail_target = nil, nil, nil
-  UI.flash, UI.page_pending = nil, nil
+  preview_pages, desc_pages = {}, {}
+  series_desc, series_creator, series_slug_current = nil, nil, nil
+  current_vol, menu_part, menu_vol = nil, nil, nil
+  F.free_browse()
+  if F.reset_flags then F.reset_flags() end
   followed_keys, followed_state = {}, 'unknown'
   UI.loading, UI.search_term, UI.recent_offset = nil, nil, nil
   UI.show_password = nil
@@ -878,7 +980,12 @@ F.row_keys = function(r)
   return keys
 end
 
-local function series_row(sr)
+-- Bare list row: id/slug/title/following/latest-update (+ short
+-- author sub-line). No description, no sort key, no raw object:
+-- descriptions load on the series page, not in every list tab.
+-- for_matching (follows/events cross-referencing) also keeps the
+-- legacy id and author sub-line those flows match/fall back on.
+local function series_row(sr, for_matching)
   if type(sr) ~= 'table' or is_manga(sr) then return nil end
   local sid = id_of(sr)
   if not sid then return nil end
@@ -920,11 +1027,14 @@ local function series_row(sr)
     if when ~= '' then upd = 'updated ' .. when end
   end
   local author_sub = table.concat(sub, ' · ')
-  local row_title = title_of(sr)
-  return { id = sid, slug = slug, legacy_id = legacy, title = row_title,
-    _sort = row_title:lower(),
-    sub = author_sub, author_sub = author_sub, update_sub = upd,
-    desc = desc_of(sr), following = following, read = F.read_flag(sr) }
+  return { id = sid, slug = slug,
+    legacy_id = for_matching and legacy or nil,
+    title = title_of(sr),
+    sub = author_sub ~= '' and author_sub or (upd or ''),
+    author_sub = for_matching and author_sub or nil,
+    update_sub = upd,
+    following = following,
+    read = F.read_flag(sr) or nil }
 end
 
 -- Is this row's series followed? The object's own `following` field, or
@@ -940,23 +1050,34 @@ end
 -- Reflect a follow/unfollow in every cached list (star markers, and the
 -- `following` carried into the series screen) without a refetch.
 local function sync_follow_state(series_id, slug, value)
-  if F.invalidate_layout then F.invalidate_layout() end
+  local changed = false
   if series_id then
-    if value then followed_keys[tostring(series_id)] = true
-    else followed_keys[tostring(series_id)] = nil end
+    if value and not followed_keys[tostring(series_id)] then
+      followed_keys[tostring(series_id)] = true; changed = true
+    elseif not value and followed_keys[tostring(series_id)] then
+      followed_keys[tostring(series_id)] = nil; changed = true
+    end
   end
   if slug then
-    if value then followed_keys[tostring(slug)] = true
-    else followed_keys[tostring(slug)] = nil end
+    if value and not followed_keys[tostring(slug)] then
+      followed_keys[tostring(slug)] = true; changed = true
+    elseif not value and followed_keys[tostring(slug)] then
+      followed_keys[tostring(slug)] = nil; changed = true
+    end
   end
   for _, list in ipairs({ home_items, search_items, browse_items }) do
     for _, r in ipairs(list) do
-      if (series_id and tostring(r.id) == tostring(series_id))
-        or (slug and r.slug and tostring(r.slug) == tostring(slug)) then
+      if ((series_id and tostring(r.id) == tostring(series_id))
+        or (slug and r.slug and tostring(r.slug) == tostring(slug)))
+        and r.following ~= value then
         r.following = value
+        changed = true
       end
     end
   end
+  -- star reserve changes row layout, but only when something
+  -- actually flipped (optimistic flip + success confirm is one)
+  if changed and F.invalidate_layout then F.invalidate_layout() end
 end
 
 -- Fetch the followed list once and cache its ids/slugs for star markers
@@ -998,7 +1119,7 @@ local function fetch_follows(force, on_done)
       end
       local rows = {}
       for _, sr in ipairs(as_list(data, { 'series', 'items', 'data' })) do
-        local r = series_row(sr)
+        local r = series_row(sr, true)
         if r then
           r.following = true
           rows[#rows + 1] = r
@@ -1057,9 +1178,10 @@ F.clear_loading = function(scr)
   if UI.loading == scr then UI.loading = nil end
 end
 
--- Parse an /events reply into release rows (newest first). Shared by
--- Recent (one day) and the followed list's latest-update sub-lines.
-F.parse_events = function(data)
+-- Parse an /events reply into bare release rows (newest first).
+-- Shared by Recent (one day) and the followed list's latest-update
+-- sub-lines; only the matching flow keeps what/part_id/legacy_id.
+F.parse_events = function(data, for_matching)
   local rows = {}
   for _, ev in ipairs(as_list(data, { 'events', 'items', 'data' })) do
     if type(ev) == 'table' then
@@ -1067,7 +1189,7 @@ F.parse_events = function(data)
       local sr = (type(ev.serie) == 'table' and ev.serie)
         or (type(ev.series) == 'table' and ev.series) or nil
       if sr and (details == '' or details:find('Prepub', 1, true)) then
-        local r = series_row(sr)
+        local r = series_row(sr, for_matching)
         if r then
           local part = type(ev.part) == 'table' and ev.part or nil
           -- the event name carries "...: Volume 3 Part 5" (seen live)
@@ -1081,11 +1203,16 @@ F.parse_events = function(data)
             what = details:match('([Vv]olume%s*%d+.*)$')
               or details:match('([Pp]art%s*%d+.*)$')
           end
-          r.what = (what and what ~= '') and what or 'new part'
-          r.sub = r.what
+          what = (what and what ~= '') and what or 'new part'
+          r.sub = what
+          r.update_sub = nil
           r.launch_t = parse_time(field(ev, { 'launch' })) or 0
-          r.part_id = part and id_of(part) or nil
-          r.read = r.read or F.read_flag(ev) or F.read_flag(part)
+          if for_matching then
+            r.what = what
+            r.part_id = part and id_of(part) or nil
+          end
+          local rd = r.read or F.read_flag(ev) or F.read_flag(part)
+          r.read = rd or nil
           rows[#rows + 1] = r
         end
       end
@@ -1110,6 +1237,7 @@ end
 -- downloaded in this app (local history as the caught-up proxy); the
 -- author line shows instead. Unknown update -> author line, never a guess.
 local function load_follows()
+  F.free_browse()  -- leaving Browse frees its catalog
   local gen = F.bump_gen()
   home_mode = 'follows'
   screen = 'home'
@@ -1129,6 +1257,7 @@ local function load_follows()
       status = #rows == 0
         and 'No followed novel series. Use Search, or Recent.'
         or nil
+      F.gc()
     end
     if #rows == 0 then finish(); return end
     local now = now_sec()
@@ -1174,7 +1303,7 @@ local function load_follows()
         'Loading latest updates...', function(data)
           if not F.gen_current(gen) then return end
           if data then
-            for _, ev in ipairs(F.parse_events(data)) do
+            for _, ev in ipairs(F.parse_events(data, true)) do
               collected[#collected + 1] = ev
             end
           end
@@ -1217,19 +1346,26 @@ F.recent_default_offset = function()
   return hour < 6 and -1 or 0
 end
 
-local function load_recent(offset)
+-- auto=true only for a fresh open of Recent (tab tap / stepper
+-- middle reset): if the current/default day has no releases yet,
+-- open on the previous day instead. The stepper shows that date
+-- and can step forward to today (explicit steps never fall back,
+-- so an empty today stays visible when asked for).
+local function load_recent(offset, auto)
+  F.free_browse()  -- leaving Browse frees its catalog
   local gen = F.bump_gen()
   home_mode = 'recent'
   screen = 'home'
   if offset ~= nil then
     UI.recent_offset = math.min(0, offset)
-  elseif UI.recent_offset == nil then
+  elseif auto or UI.recent_offset == nil then
     UI.recent_offset = F.recent_default_offset()
   end
   home_items, home_page = {}, 1
   F.set_loading('home')
   if followed_state ~= 'known' and followed_state ~= 'failed' then
-    ensure_follows(function() load_recent(UI.recent_offset) end)
+    ensure_follows(function()
+      load_recent(UI.recent_offset, auto) end)
     return
   end
   local day = F.recent_day_epoch(UI.recent_offset)
@@ -1237,8 +1373,8 @@ local function load_recent(offset)
   api_get(F.events_path(day, day + 86400), 'Loading recent releases...',
     function(data, err)
       if not F.gen_current(gen) or home_mode ~= 'recent' then return end
-      F.clear_loading('home')
       if not data then
+        F.clear_loading('home')
         status = 'Recent failed: ' .. tostring(err)
         return
       end
@@ -1247,9 +1383,15 @@ local function load_recent(offset)
         -- keep only the selected day (launch dates are UTC); a missing
         -- launch is kept rather than silently dropped
         if r.launch_t == 0 or iso_date(r.launch_t) == iso_date(day) then
+          r.launch_t = nil  -- bare row: day filter is done with it
           rows[#rows + 1] = r
         end
       end
+      if auto and #rows == 0 then
+        load_recent(UI.recent_offset - 1, false)
+        return
+      end
+      F.clear_loading('home')
       home_items, home_page = rows, 1
       if #rows == 0 then
         status = 'No prepub releases on ' .. label .. '.'
@@ -1258,6 +1400,7 @@ local function load_recent(offset)
       else
         status = nil
       end
+      F.gc()
     end, { salvage_events = true })
 end
 
@@ -1272,6 +1415,7 @@ end
 -- fallback pages GET /series (limit/skip, pagination.lastPage) matching
 -- titles locally. Capped so a search stays finite.
 local function do_search(q)
+  F.free_browse()  -- leaving Browse frees its catalog
   local gen = F.bump_gen()
   UI.search_term = q
   search_items, search_page, screen = {}, 1, 'search'
@@ -1288,6 +1432,7 @@ local function do_search(q)
     search_items, search_page, screen = rows, 1, 'search'
     F.clear_loading('search')
     status = #rows == 0 and 'No novel series matched. Try fewer words.' or nil
+    F.gc()
   end
   -- SeriesQuery proto: query / type / sort / only_follows / only_catchups.
   -- Try the server-side search first; fall back to paging GET /series and
@@ -1355,9 +1500,10 @@ end
 
 ------------------------------------------------------------------ browse all series
 
--- Page through GET /series in chunks of 50, NOVEL only, each chunk sorted
--- by title (the API's own order is undocumented). Fetched chunks stay in
--- memory for the session; Next past the loaded rows fetches more.
+-- Page through GET /series in chunks of 50, NOVEL only, bare rows
+-- sorted by title (the API's own order is undocumented). The
+-- catalog is freed when Browse is left (F.free_browse); returning
+-- reloads it. Sort keys are transient, never retained per row.
 local function load_browse_more(on_done)
   if browse_done then if on_done then on_done() end; return end
   if UI.browse_loading then if on_done then on_done() end; return end
@@ -1367,10 +1513,9 @@ local function load_browse_more(on_done)
   local gen = UI.gen
   local added, chunks = 0, 0
   local function superseded()
-    -- tab switch / series open cancelled the chunk request: clear
-    -- the flag so returning to Browse resumes from browse_skip
-    -- with the chunks already in memory, instead of wedging on
-    -- browse_loading forever
+    -- tab switch / series open cancelled the chunk request (and
+    -- freed the catalog): clear the flag so returning to Browse
+    -- reloads instead of wedging on browse_loading forever
     if UI.browse_load_id == load_id then UI.browse_loading = nil end
   end
   local function chunk(tries)
@@ -1384,11 +1529,13 @@ local function load_browse_more(on_done)
             return
           end
           UI.browse_loading = nil
+          UI.page_pending, UI.page_queue = nil, nil
           if F.gen_current(gen) and screen == 'browse' then
             status = 'Browse failed: ' .. tostring(err)
             F.clear_loading('browse')
             UI.rail_target = nil
           end
+          F.gc()
           if on_done then on_done() end
           return
         end
@@ -1405,10 +1552,13 @@ local function load_browse_more(on_done)
           browse_items[#browse_items + 1] = r
           added = added + 1
         end
-        table.sort(browse_items, function(a, b)
-          return (a._sort or a.title:lower())
-            < (b._sort or b.title:lower())
-        end)
+        local decorated = {}
+        for i, r in ipairs(browse_items) do
+          decorated[i] = { r.title:lower(), r }
+        end
+        table.sort(decorated, function(a, b) return a[1] < b[1] end)
+        for i, d in ipairs(decorated) do browse_items[i] = d[2] end
+        decorated = nil
         UI.browse_index, UI.browse_index_n = nil, nil
         if F.invalidate_layout then F.invalidate_layout() end
         chunks = chunks + 1
@@ -1416,8 +1566,8 @@ local function load_browse_more(on_done)
         browse_skip = browse_skip + (tonumber(pg.limit) or #list)
         if pg.lastPage == true or #list == 0 then browse_done = true end
         if not F.gen_current(gen) or screen ~= 'browse' then
-          -- switched away mid-catalog: keep the chunks, stop the
-          -- chain; open_browse resumes it on return
+          -- switched away mid-catalog: stop the chain (the catalog
+          -- itself was freed by the navigation that left Browse)
           UI.browse_loading = nil
           if on_done then on_done() end
           return
@@ -1426,7 +1576,10 @@ local function load_browse_more(on_done)
           -- redraw on the first chunk (replaces the skeleton) and
           -- then only every few chunks: a full e-ink redraw per
           -- 50-series chunk made the catalog load crawl
-          if chunks == 1 or chunks % 4 == 0 then refresh() end
+          if chunks == 1 or chunks % 4 == 0 then
+            F.gc()
+            refresh()
+          end
           chunk(tries - 1)
         else
           UI.browse_loading = nil
@@ -1436,6 +1589,7 @@ local function load_browse_more(on_done)
             F.browse_jump(l)
             UI.rail_target = nil
           end
+          F.gc()  -- raw chunk replies are done with
           refresh()
           if on_done then on_done() end
         end
@@ -1554,6 +1708,42 @@ local function volume_sub(vrow)
   return total .. (total == 1 and ' part' or ' parts')
 end
 
+-- Bare strings extracted from a raw series/volume object at parse
+-- time, so the raw object (description, creators, cover tables)
+-- is never retained in a row.
+F.creator_string = function(t)
+  local creators = type(t) == 'table'
+    and field(t, { 'creators', 'author' }) or nil
+  if type(creators) == 'table' then
+    local first = nil
+    for _, c in ipairs(creators) do
+      if type(c) == 'table' then
+        local name, role = field(c, { 'name' }), field(c, { 'role' })
+        if name and role and tostring(role):upper() == 'AUTHOR' then
+          return tostring(name)
+        end
+        if name and not first then first = tostring(name) end
+      elseif c and not first then
+        first = tostring(c)
+      end
+    end
+    return first
+  elseif creators then
+    return tostring(creators)
+  end
+  return nil
+end
+F.cover_string = function(t)
+  if type(t) ~= 'table' then return nil end
+  if type(t.cover) == 'table' then
+    local u = field(t.cover, { 'coverUrl', 'url', 'src' })
+    if u then return tostring(u) end
+  end
+  local u = field(t, { 'coverUrl', 'cover', 'thumbnail', 'image' })
+  if type(u) == 'string' and u:match('^https?://') then return u end
+  return nil
+end
+
 -- Series screen rows are VOLUMES ONLY. Parts live in each volume row's
 -- parts_rows and show on the volume screen. (v0.3.4 interleaved parts
 -- into this list and load_volume_parts inserted them again on every
@@ -1562,8 +1752,13 @@ local function build_series_rows(data, series_id)
   local rows = {}
   local volumes = as_list(data, { 'volumes' })
   if type(data) == 'table' and type(data.series) == 'table' then
+    -- detail page: keep only bare strings, never the raw object.
+    -- This is the one description held, for the open series only.
     series_title = title_of(data.series)
-    series_meta = data.series
+    series_desc = desc_of(data.series) or series_desc
+    local slug = field(data.series, { 'slug' })
+    if slug then series_slug_current = tostring(slug) end
+    series_creator = F.creator_string(data.series) or series_creator
     local f = field(data.series, { 'following' })
     if f ~= nil then series_following = f == true end
   end
@@ -1582,16 +1777,25 @@ local function build_series_rows(data, series_id)
       local parts = type(v.parts) == 'table' and v.parts or {}
       local total = tonumber(field(vol,
         { 'totalParts', 'total_parts', 'partCount', 'partsCount', 'numParts' }))
+      local pub = field(vol, { 'publishing', 'publishingDate' })
+      local vnum = field(vol, { 'volumeNumber', 'number', 'num' })
       local vrow = {
         kind = 'vol', title = title_of(vol), sub = '',
-        desc = desc_of(vol), read = F.read_flag(vol),
+        read = F.read_flag(vol) or nil,
         volume_id = id_of(vol), series_id = series_id,
-        total_parts = total, loaded = false,
-        volume = vol, parts_rows = {},
+        total_parts = total, loaded = false, parts_rows = {},
+        -- bare fields the volume/download pages need; the raw
+        -- volume object and its description are NOT retained
+        -- (description is fetched when the volume opens)
+        publishing = pub and tostring(pub) or nil,
+        owned = field(vol, { 'owned' }) == true or nil,
+        creator = F.creator_string(vol),
+        cover_url = F.cover_string(vol),
+        vol_num = tonumber(vnum) and math.floor(tonumber(vnum)) or nil,
       }
       local seen = {}
       for _, p in ipairs(parts) do
-        local r = part_row(p, series_id, vol)
+        local r = part_row(p, series_id, vrow)
         if r and not seen[r.part_id] then
           seen[r.part_id] = true
           r.num = #vrow.parts_rows + 1
@@ -1610,16 +1814,69 @@ local function build_series_rows(data, series_id)
   return rows
 end
 
-local function open_series(series_id, title, back, desc, following)
+-- Description detail, fetched only on the page that shows it and
+-- tolerant of failure (no description is a fine outcome; an error
+-- status for a missing synopsis is not). Silent: no busy label.
+F.fetch_series_desc = function(gen, sid)
+  if series_desc then return end
+  api_get('/series/' .. url_encode(sid), nil, function(data)
+    if not F.gen_current(gen) or series_id_current ~= sid then return end
+    if not data then return end
+    local sr = type(data.series) == 'table' and data.series or data
+    series_desc = desc_of(sr) or series_desc
+    local slug = field(sr, { 'slug' })
+    if slug then series_slug_current = tostring(slug) end
+    series_creator = F.creator_string(sr) or series_creator
+    local f = field(sr, { 'following' })
+    if f ~= nil then series_following = f == true end
+    F.gc()
+    refresh()
+  end)
+end
+
+F.fetch_volume_desc = function(row, gen, on_done)
+  if row.desc or row.desc_tried or not row.volume_id then
+    if on_done then on_done() end
+    return
+  end
+  row.desc_tried = true
+  api_get('/volumes/' .. url_encode(row.volume_id), nil,
+    function(data)
+      if data then
+        local vol = type(data.volume) == 'table' and data.volume or data
+        row.desc = desc_of(vol) or row.desc
+        row.creator = row.creator or F.creator_string(vol)
+        row.cover_url = row.cover_url or F.cover_string(vol)
+        local pub = field(vol, { 'publishing', 'publishingDate' })
+        if pub and not row.publishing then
+          row.publishing = tostring(pub)
+        end
+        if field(vol, { 'owned' }) == true then row.owned = true end
+      end
+      F.gc()
+      if on_done then on_done() end
+      refresh()
+    end, { on_supersede = function()
+      -- superseded (e.g. download prefetch): still run the
+      -- continuation so no in-progress flag is left stuck
+      if on_done then on_done() end
+    end })
+end
+
+local function open_series(series_id, title, back, following, slug)
   if not series_id then status = 'No series id for that row.'; return end
+  F.free_browse()  -- opening a series leaves Browse: free catalog
+  preview_pages, desc_pages = {}, {}
+  UI.preview_desc = {}
   local gen = F.bump_gen()
   series_title = title or 'Series'
   series_id_current = series_id
-  series_meta = nil
-  series_desc = desc
+  series_creator, series_desc = nil, nil
+  series_slug_current = slug and tostring(slug) or nil
   series_following = following
   series_back = back or 'home'
   series_rows, series_page = {}, 1
+  current_vol, menu_part, menu_vol = nil, nil, nil
   screen = 'series'
   F.set_loading('series')
   api_get('/series/' .. url_encode(series_id) .. '/aggregate', 'Loading series...',
@@ -1631,6 +1888,8 @@ local function open_series(series_id, title, back, desc, following)
         if #rows > 0 then
           series_rows = rows
           F.clear_loading('series')
+          F.gc()  -- aggregate raw reply is done with
+          F.fetch_series_desc(gen, series_id)
           return
         end
       end
@@ -1643,10 +1902,13 @@ local function open_series(series_id, title, back, desc, following)
             series_rows = build_series_rows(data2, series_id)
             if #series_rows == 0 then
               status = 'No volumes in the reply.'
+            else
+              F.fetch_series_desc(gen, series_id)
             end
           else
             status = 'Series failed: ' .. tostring(err2 or err)
           end
+          F.gc()
         end)
     end)
 end
@@ -1668,11 +1930,13 @@ local function load_volume_parts(row, on_done)
       if current then F.clear_loading('volume') end
       if not data then
         if current then status = 'Parts failed: ' .. tostring(err) end
+        F.gc()
+        if on_done then on_done(false) end
         return
       end
       local fresh, seen = {}, {}
       for _, p in ipairs(as_list(data, { 'parts', 'items', 'data' })) do
-        local r = part_row(p, row.series_id, row.volume)
+        local r = part_row(p, row.series_id, row, true)  -- open volume: part descs kept, freed on leaving
         if r and not seen[r.part_id] then
           seen[r.part_id] = true
           r.num = #fresh + 1
@@ -1687,38 +1951,78 @@ local function load_volume_parts(row, on_done)
       if current and #fresh == 0 then
         status = 'No parts in the reply for that volume.'
       end
-      if on_done then on_done() end
+      F.gc()
+      if on_done then on_done(true) end
     end)
 end
 
+-- Free the one volume's descriptions (its own + its parts').
+F.strip_volume_desc = function(row)
+  if not row then return end
+  row.desc, row.desc_tried = nil, nil
+  for _, r in ipairs(row.parts_rows or {}) do
+    r.desc, r.desc_tried = nil, nil
+  end
+  UI.desc_cache_text, UI.desc_cache_lines = nil, nil
+end
+
+-- Open a volume immediately; skeleton rows while parts load, and
+-- the volume description is fetched on this page only.
+F.open_volume = function(row)
+  for _, r in ipairs(series_rows) do
+    if r ~= row then F.strip_volume_desc(r) end
+  end
+  current_vol, volume_page, screen = row, 1, 'volume'
+  status = nil
+  if not row.loaded then
+    local gen = F.bump_gen()
+    F.cancel_pending()
+    F.set_loading('volume')
+    load_volume_parts(row, function(ok)
+      if ok and screen == 'volume' and current_vol == row then
+        F.fetch_volume_desc(row, gen)
+      end
+    end)
+  else
+    F.fetch_volume_desc(row, UI.gen)
+  end
+end
+
 -- Follow/unfollow: PUT /me/follow/{id} to follow, DELETE to unfollow
--- (confirmed in gvellut/jncep's client; no body). State updates only on
--- success; a 409 means the server already has us following, so sync to
--- that instead of faking or erroring.
+-- (confirmed in gvellut/jncep's client; no body). The star flips
+-- immediately (optimistic) and reverts if the request fails; a
+-- 409 means the server already has us following, so sync to that.
 local function toggle_follow()
-  if not series_id_current then return end
+  if not series_id_current or UI.follow_pending then return end
   local sid = series_id_current
-  local want = not series_following
+  local slug = series_slug_current
+  local prev = series_following
+  local want = not prev
+  -- optimistic: flip the star (and list markers) right away,
+  -- while the request is still processing
+  UI.follow_pending = sid
+  series_following = want
+  sync_follow_state(sid, slug, want)
+  refresh()
+  local function revert()
+    if UI.follow_pending == sid then UI.follow_pending = nil end
+    if series_id_current == sid then series_following = prev end
+    sync_follow_state(sid, slug, prev)
+  end
   request({ url = API .. '/me/follow/' .. url_encode(sid),
-      method = want and 'PUT' or 'DELETE', auth = true },
+      method = want and 'PUT' or 'DELETE', auth = true,
+      on_supersede = revert },
     want and 'Following...' or 'Unfollowing...', function(resp, err, code)
+      if UI.follow_pending == sid then UI.follow_pending = nil end
       local msg
       if resp or code == 409 then
-        if series_id_current == sid then
-          series_following = want or code == 409
-        end
-        if type(series_meta) == 'table'
-          and series_id_current == sid then
-          series_meta.following = want or code == 409
-        end
-        sync_follow_state(sid,
-          type(series_meta) == 'table' and series_id_current == sid
-            and field(series_meta, { 'slug' }) or nil,
-          want or code == 409)
+        local final = want or code == 409
+        if series_id_current == sid then series_following = final end
+        sync_follow_state(sid, slug, final)
         follows_stale = true
-        msg = (want or code == 409) and 'Following this series.'
-          or 'Unfollowed.'
+        msg = final and 'Following this series.' or 'Unfollowed.'
       else
+        revert()  -- failed: change the star back
         msg = (want and 'Follow failed: ' or 'Unfollow failed: ')
           .. tostring(err)
       end
@@ -1726,11 +2030,12 @@ local function toggle_follow()
         if UI.loading == 'series' then
           -- the toggle superseded the aggregate load; restart it
           -- so the volume list still arrives
-          open_series(sid, series_title, series_back, series_desc,
-            series_following)
+          open_series(sid, series_title, series_back,
+            series_following, slug)
         end
         status = msg
       end
+      refresh()
     end)
 end
 
@@ -1968,45 +2273,17 @@ local function image_urls(html)
 end
 
 local function creator_of(vol)
-  local function from(t)
-    local creators = t and field(t, { 'creators', 'author' })
-    if type(creators) == 'table' then
-      local first = nil
-      for _, c in ipairs(creators) do
-        if type(c) == 'table' then
-          local name, role = field(c, { 'name' }), field(c, { 'role' })
-          if name and role and tostring(role):upper() == 'AUTHOR' then
-            return tostring(name)
-          end
-          if name and not first then first = tostring(name) end
-        elseif c and not first then
-          first = tostring(c)
-        end
-      end
-      return first
-    elseif creators then
-      return tostring(creators)
-    end
-    return nil
-  end
-  return from(vol) or from(series_meta) or 'Unknown Author'
+  if type(vol) == 'table' and vol.creator then return vol.creator end
+  return F.creator_string(vol) or series_creator or 'Unknown Author'
 end
 
 local function cover_url_of(vol)
-  if type(vol) ~= 'table' then return nil end
-  if type(vol.cover) == 'table' then
-    local u = field(vol.cover, { 'coverUrl', 'url', 'src' })
-    if u then return tostring(u) end
-  end
-  local u = field(vol, { 'coverUrl', 'cover', 'thumbnail', 'image' })
-  if type(u) == 'string' and u:match('^https?://') then return u end
-  return nil
+  if type(vol) == 'table' and vol.cover_url then return vol.cover_url end
+  return F.cover_string(vol)
 end
 
 local function volume_number(vol_row)
-  local vol = vol_row.volume or {}
-  local n = field(vol, { 'volumeNumber', 'number', 'num' })
-  if tonumber(n) then return math.floor(tonumber(n)) end
+  if vol_row.vol_num then return vol_row.vol_num end
   local m = tostring(vol_row.title or ''):match('[Vv]olume%s*(%d+)')
     or tostring(vol_row.title or ''):match('[Vv]ol%.?%s*(%d+)')
   return m and tonumber(m) or nil
@@ -2077,13 +2354,33 @@ local function build_ncx(job)
     .. table.concat(points) .. '</navMap></ncx>\n'
 end
 
-local start_epub  -- forward declaration (fallback restart in epub_abort)
+local start_epub  -- forward declaration
+
+-- Any error, anywhere, resets every in-progress flag: a failed
+-- download/preview/request must never leave navigation stuck
+-- (on-device, a failed download left the in-progress flag set).
+F.reset_flags = function()
+  if epub_job and epub_job.started then
+    pcall(function() epub_job.folder:remove(epub_job.target) end)
+  end
+  epub_job, busy = nil, nil
+  if pending and pending.handle then
+    pcall(function() pending.handle:cancel() end)
+  end
+  pending = nil
+  UI.loading, UI.dl_progress, UI.dl_pending = nil, nil, nil
+  UI.browse_loading, UI.page_pending, UI.page_queue = nil, nil, nil
+  UI.rail_target, UI.flash, UI.follow_pending = nil, nil, nil
+  F.clear_layout_caches()
+  F.gc()
+end
 
 local function epub_abort(job, msg)
   if job.started then pcall(function() job.folder:remove(job.target) end) end
   epub_job, busy = nil, nil
-  UI.dl_progress = nil
+  UI.dl_progress, UI.dl_pending, UI.loading = nil, nil, nil
   status = msg
+  F.gc()
   refresh()
 end
 
@@ -2103,7 +2400,7 @@ local function epub_finish(job)
       .. (job.img_failures == 1 and ' image' or ' images') .. ' omitted'
   end
   epub_job, busy = nil, nil
-  UI.dl_progress = nil
+  UI.dl_progress, UI.dl_pending, UI.loading = nil, nil, nil
   local part_ids = {}
   for _, p in ipairs(job.parts_done) do
     if p.part_id then part_ids[#part_ids + 1] = p.part_id end
@@ -2118,6 +2415,7 @@ local function epub_finish(job)
   UI.done_vol = job.vol_row
   status = nil
   screen = 'done'
+  F.gc()
   refresh()
 end
 
@@ -2179,6 +2477,7 @@ local function epub_part_images(job, row, html, urls, i, img_map)
     UI.dl_progress = { vol_id = job.volume_id,
       part_id = job.trigger_part,
       frac = math.min(1, #job.parts_done / math.max(1, #job.parts)) }
+    F.gc()  -- part XHTML/images are done with
     refresh()
     epub_next_part(job)
     return
@@ -2245,23 +2544,13 @@ end
 -- Always Downloads: Books was confirmed unwritable on-device and the
 -- folder choice was removed. trigger_part marks which row's download
 -- icon becomes the progress circle.
-start_epub = function(vol_row, trigger_part)
-  if epub_job then status = 'An EPUB download is already running.'; return end
-  local rows = vol_row.parts_rows or {}
-  local available, locked = {}, 0
-  for _, r in ipairs(rows) do
-    if r.locked then locked = locked + 1
-    else available[#available + 1] = r end
-  end
-  if #available == 0 then
-    status = 'No readable parts in this volume yet (all unreleased or '
-      .. 'expired), so there is nothing to put in an EPUB.'
-    return
-  end
+local function begin_epub(vol_row, trigger_part, back_screen,
+    available, locked, rows)
   local folder_name = 'Downloads'
   local okf, folder = pcall(function()
     return ctx.files:folder(folder_name) end)
   if not okf or not folder then
+    UI.dl_pending, UI.dl_progress, busy = nil, nil, nil
     status = 'The Downloads folder is not available to this app.'
     return
   end
@@ -2281,9 +2570,7 @@ start_epub = function(vol_row, trigger_part)
       if not exists(cand) then target = cand; break end
     end
   end
-  local vol = vol_row.volume or {}
-  local total = tonumber(field(vol, { 'totalParts', 'total_parts' }))
-    or #rows
+  local total = vol_row.total_parts or #rows
   local parts_seg = nil
   if locked > 0 or total > #available then
     local first, last = available[1].num, available[#available].num
@@ -2295,17 +2582,16 @@ start_epub = function(vol_row, trigger_part)
       parts_seg = #available .. ' of ' .. total .. ' parts'
     end
   end
-  local desc = field(vol, { 'description' })
   local job = {
     folder = folder, folder_name = folder_name,
     vol_row = vol_row, volume_id = vol_row.volume_id, vol_num = num,
-    trigger_part = trigger_part, back_screen = screen,
+    trigger_part = trigger_part, back_screen = back_screen or screen,
     series_id = vol_row.series_id or series_id_current,
     target = target, started = false, offset = 0,
     entries = {}, manifest = {}, spine = {}, parts = available, idx = 0,
     parts_done = {}, img_map = {}, img_count = 0, img_failures = 0,
-    book_title = book_title, creator = creator_of(vol),
-    description = desc and tostring(desc) or nil,
+    book_title = book_title, creator = creator_of(vol_row),
+    description = vol_row.desc,
     identifier = 'urn:jnovel:' .. tostring(series_id_current or 'series')
       .. '-' .. tostring(vol_row.volume_id or 'volume')
       .. '-' .. tostring(now_sec()),
@@ -2327,7 +2613,7 @@ start_epub = function(vol_row, trigger_part)
   end
   busy = 'EPUB: starting...'
   refresh()
-  local cover_url = cover_url_of(vol)
+  local cover_url = cover_url_of(vol_row)
   if not cover_url then epub_next_part(job); return end
   job.cover_tried = true
   busy = 'EPUB: cover...'
@@ -2351,6 +2637,46 @@ start_epub = function(vol_row, trigger_part)
       job.spine[#job.spine + 1] = 'cover'
     end
     epub_next_part(job)
+  end)
+end
+
+start_epub = function(vol_row, trigger_part, back_screen)
+  if epub_job or UI.dl_pending then
+    status = 'An EPUB download is already running.'
+    return
+  end
+  local rows = vol_row.parts_rows or {}
+  local available, locked = {}, 0
+  for _, r in ipairs(rows) do
+    if r.locked then locked = locked + 1
+    else available[#available + 1] = r end
+  end
+  if #available == 0 then
+    UI.dl_pending, UI.dl_progress, busy = nil, nil, nil
+    status = 'No readable parts in this volume yet (all unreleased or '
+      .. 'expired), so there is nothing to put in an EPUB.'
+    return
+  end
+  -- release other caches before loading parts; part descriptions
+  -- go too (preview can refetch one), the volume description is
+  -- kept/fetched for the EPUB metadata
+  F.release_other_caches()
+  for _, r in ipairs(rows) do r.desc, r.desc_tried = nil, nil end
+  UI.dl_pending = true
+  UI.dl_progress = { vol_id = vol_row.volume_id,
+    part_id = trigger_part, frac = 0 }
+  busy = 'EPUB: starting...'
+  refresh()
+  F.fetch_volume_desc(vol_row, UI.gen, function()
+    UI.dl_pending = nil
+    local ok, e = pcall(begin_epub, vol_row, trigger_part,
+      back_screen, available, locked, rows)
+    if not ok then
+      F.reset_flags()
+      status = 'EPUB failed: ' .. short(e, 60)
+        .. ' Nothing was saved.'
+      refresh()
+    end
   end)
 end
 
@@ -2481,8 +2807,15 @@ local function start_preview(part, vol, back)
     status = locked_reason(part)
     return
   end
-  UI.preview_desc = {}
-  if part.desc then
+  -- release other caches before loading the part text
+  F.release_other_caches()
+  preview_pages, preview_page, preview_capped = {}, 1, false
+  screen = 'preview'
+  local gen = F.bump_gen()
+  F.set_loading('preview')
+  local function set_preview_desc()
+    UI.preview_desc = {}
+    if not part.desc then return end
     local wrapped = {}
     for para in (part.desc .. '\n\n'):gmatch('(.-)\n\n') do
       wrap_into(wrapped, para:gsub('%s+', ' '), 'small', W - 2 * SIDE)
@@ -2495,36 +2828,61 @@ local function start_preview(part, vol, back)
         'small', W - 2 * SIDE)
     end
   end
-  preview_pages, preview_page, preview_capped = {}, 1, false
-  screen = 'preview'
-  local gen = F.bump_gen()
-  F.set_loading('preview')
-  local url = EMBED .. '/' .. url_encode(part.part_id) .. '/data.xhtml'
-  request({ url = url, auth = true, timeout = 60000 },
-    'Loading preview...', function(resp, err)
-      if not F.gen_current(gen) then return end  -- backed out
-      F.clear_loading('preview')
-      if not resp then
-        status = 'Preview failed: ' .. tostring(err)
-        screen = menu_back
-        return
-      end
-      if #resp.body < 40 then
-        status = 'Preview failed: part came back empty: '
-          .. body_snippet(resp.body)
-        screen = menu_back
-        return
-      end
-      -- a truncated body (resp.bytes > #resp.body) is fine here: the
-      -- preview only needs the first pages
-      local extra = #UI.preview_desc > 0
-        and (#UI.preview_desc * (line_height('small') + 2) + 18) or 0
-      preview_pages, preview_capped =
-        preview_paginate(xhtml_to_paragraphs(resp.body), extra)
-      preview_page = 1
-      status = nil
-      screen = 'preview'
-    end)
+  local function fetch_xhtml()
+    if not F.gen_current(gen) or screen ~= 'preview'
+      or UI.dl_pending or epub_job then
+      if UI.loading == 'preview' then UI.loading = nil end
+      return
+    end
+    set_preview_desc()
+    local url = EMBED .. '/' .. url_encode(part.part_id) .. '/data.xhtml'
+    request({ url = url, auth = true, timeout = 60000,
+        on_supersede = function()
+          if UI.loading == 'preview' then UI.loading = nil end
+        end },
+      'Loading preview...', function(resp, err)
+        if not F.gen_current(gen) then return end  -- backed out
+        F.clear_loading('preview')
+        if not resp or #resp.body < 40 then
+          -- any preview error resets the in-progress flags and
+          -- returns to the list: navigation always works
+          UI.dl_progress, UI.dl_pending, busy = nil, nil, nil
+          preview_pages, preview_page = {}, 1
+          status = not resp
+            and ('Preview failed: ' .. tostring(err))
+            or ('Preview failed: part came back empty: '
+              .. body_snippet(resp.body))
+          screen = menu_back
+          F.gc()
+          return
+        end
+        -- a truncated body (resp.bytes > #resp.body) is fine here: the
+        -- preview only needs the first pages
+        local extra = #UI.preview_desc > 0
+          and (#UI.preview_desc * (line_height('small') + 2) + 18) or 0
+        preview_pages, preview_capped =
+          preview_paginate(xhtml_to_paragraphs(resp.body), extra)
+        preview_page = 1
+        status = nil
+        screen = 'preview'
+        F.gc()
+      end)
+  end
+  if part.desc or part.desc_tried then
+    fetch_xhtml()
+  else
+    -- part description loads on this page only, tolerant of
+    -- failure (the preview itself is what matters)
+    part.desc_tried = true
+    api_get('/parts/' .. url_encode(part.part_id), nil,
+      function(data)
+        if data then
+          local pr = type(data.part) == 'table' and data.part or data
+          part.desc = desc_of(pr) or part.desc
+        end
+        fetch_xhtml()
+      end, { on_supersede = fetch_xhtml })
+  end
 end
 
 -- Download icon on a part row / in the preview: the volume EPUB flow
@@ -2539,8 +2897,7 @@ local function menu_get_epub()
   if UI.loading == 'preview' or UI.loading == 'volume' then
     UI.loading = nil
   end
-  start_epub(menu_vol, menu_part and menu_part.part_id)
-  if epub_job then epub_job.back_screen = from end
+  start_epub(menu_vol, menu_part and menu_part.part_id, from)
 end
 
 ------------------------------------------------------------------ drawing
@@ -2565,7 +2922,6 @@ F.header_action = function()
   return nil
 end
 F.header_icon_cx = function() return W - SIDE - 20 end
-F.header_icon_cy = function() return 24 + 19 end  -- first title line
 F.header_reserve = function()
   return F.header_action() and C.HEAD_ICON_DX or 0
 end
@@ -2645,6 +3001,16 @@ header_bottom = function()
   return header_bottom_for(title, sub, F.header_reserve())
 end
 
+-- Header action icon vertically centered with the whole title
+-- block (title lines + subtitle), not just the first title line:
+-- on volume/preview the subtitle made it sit visibly high.
+F.header_icon_cy = function()
+  local title, sub = current_header()
+  local bottom = header_bottom_for(title, sub, F.header_reserve())
+  local content_bottom = bottom - ((sub and sub ~= '') and 6 or 12)
+  return math.floor((24 + content_bottom) / 2)
+end
+
 local function draw_header(gg, title, sub)
   local reserve = F.header_reserve()
   local lines = header_title_lines(title, reserve)
@@ -2693,11 +3059,12 @@ end
 -- The status/busy line gets its own reserved band above the button bar:
 -- the list area shrinks to fit above it, so status text can never render
 -- over list rows (it did, over the last rows, in v0.2.0).
--- Transient status/error text auto-clears after ~5s (ctx:after is the
--- firmware timer, as used by the rss app). A status describing an
--- ongoing operation (busy/pending/download) is never cleared.
+-- Transient status/error text stays ~15s (was 5s: errors vanished
+-- before they could be read). A status describing an ongoing
+-- operation (busy/pending/download) is never cleared.
 F.status_watch = function()
-  if not status or busy or pending or epub_job then
+  if not status or status == '' or busy or pending or epub_job
+    or UI.dl_pending then
     UI.status_seen = nil
     return
   end
@@ -2705,8 +3072,9 @@ F.status_watch = function()
   UI.status_seen = status
   local seen = status
   pcall(function()
-    ctx:after(5000, function()
-      if status == seen and not busy and not pending and not epub_job then
+    ctx:after(C.STATUS_MS, function()
+      if status == seen and not busy and not pending and not epub_job
+        and not UI.dl_pending then
         status = nil
         UI.status_seen = nil
         refresh()
@@ -2750,27 +3118,31 @@ end
 -- text on the desc screen. No description -> no block, no placeholder.
 local function current_desc()
   if screen == 'series' then
-    return desc_of(series_meta) or series_desc
+    return series_desc
   elseif screen == 'volume' and current_vol then
-    return current_vol.desc or desc_of(current_vol.volume)
+    return current_vol.desc
   end
   return nil
 end
 
-local desc_cache_text, desc_cache_lines = nil, {}
+-- wrapped lines for the one open description only; freed with
+-- the layout caches when the page is left
 local function desc_block_lines()
   local d = current_desc()
   if not d then return {} end
-  if d ~= desc_cache_text then
-    desc_cache_text = d
-    desc_cache_lines = {}
+  if d ~= UI.desc_cache_text then
+    UI.desc_cache_text = d
+    UI.desc_cache_lines = {}
     for para in (d .. '\n\n'):gmatch('(.-)\n\n') do
-      wrap_into(desc_cache_lines, para:gsub('%s+', ' '), 'small', W - 2 * SIDE)
+      wrap_into(UI.desc_cache_lines, para:gsub('%s+', ' '),
+        'small', W - 2 * SIDE)
+      if #UI.desc_cache_lines > 5 then break end
     end
   end
+  local lines = UI.desc_cache_lines
   local out = {}
-  for i = 1, math.min(5, #desc_cache_lines) do out[i] = desc_cache_lines[i] end
-  if #desc_cache_lines > 5 then
+  for i = 1, math.min(5, #lines) do out[i] = lines[i] end
+  if #lines > 5 then
     out[5] = fit(out[5] .. ' ...', 'small', W - 2 * SIDE)
   end
   return out
@@ -2889,30 +3261,73 @@ local function draw_body(gg, text)
   end
 end
 
--- Settings body: download-folder choice (radio rows) and Log out,
--- both above the navigation bar. (Log out used to be squeezed into
--- the bar itself, truncated to "Log ~".) One layout function feeds
--- both drawing and tap hit-testing.
+-- Completion screen: each segment on its own spaced line(s),
+-- spread down the page instead of one dense paragraph.
+F.draw_done = function(gg)
+  local y = header_bottom() + 56
+  local bottom = list_bottom() - 12
+  for seg in (tostring(done_msg or '') .. '\n'):gmatch('(.-)\n') do
+    if seg ~= '' then
+      local lines = {}
+      wrap_into(lines, seg, 'medium', W - 2 * SIDE)
+      for _, l in ipairs(lines) do
+        if y + line_height('medium') > bottom then return end
+        gg:text(SIDE, y, l, { font = font('medium') })
+        y = y + line_height('medium') + 8
+      end
+      y = y + 30  -- clear space between segments
+    end
+  end
+end
+
+-- Settings body: facts wrapped within the margins (the middle
+-- fact used to clip at the right edge), generous spacing, maker
+-- blurb, and Log out above the navigation bar. One layout
+-- function feeds both drawing and tap hit-testing.
 local function settings_layout()
-  local note_y = header_bottom() + 34
+  local width = W - 2 * SIDE
+  local lh = line_height('small')
+  local facts = {
+    'EPUBs save to the Downloads folder.',
+    'Open them from your Bookshelf in the regular reader.',
+    'Logging out removes the login token.',
+  }
+  local blurb = 'Built in conjunction with Muse (Meta AI) using '
+    .. 'AI pair-programming; design, testing, and product '
+    .. 'decisions by jpazer.'
+  local lines = {}
+  local y = header_bottom() + 40
+  local note_y = y
+  for _, fact in ipairs(facts) do
+    local wrapped = {}
+    wrap_into(wrapped, fact, 'small', width)
+    for _, l in ipairs(wrapped) do
+      lines[#lines + 1] = { text = l, x = SIDE, y = y }
+      y = y + lh + 8
+    end
+    y = y + 20  -- space between facts
+  end
+  y = y + 16
+  local blurb_y = y
+  local wrapped = {}
+  wrap_into(wrapped, blurb, 'small', width)
+  for _, l in ipairs(wrapped) do
+    lines[#lines + 1] = { text = l, x = SIDE, y = y, blurb = true }
+    y = y + lh + 8
+  end
   return {
     note_y = note_y,
-    logout = token and { x = SIDE, y = note_y + 150, w = 220, h = 64 }
+    blurb_y = blurb_y,
+    lines = lines,
+    logout = token and { x = SIDE, y = y + 28, w = 220, h = 64 }
       or nil,
   }
 end
 
 local function draw_settings(gg)
   local L = settings_layout()
-  local lines = {
-    'EPUBs save to the Downloads folder.',
-    'Open them from your Bookshelf in the regular reader.',
-    'Logging out removes the login token.',
-  }
-  local y = L.note_y
-  for _, l in ipairs(lines) do
-    gg:text(SIDE, y, l, { font = font('small') })
-    y = y + line_height('small') + 14  -- each fact its own line
+  for _, l in ipairs(L.lines) do
+    gg:text(l.x, l.y, l.text, { font = font('small') })
   end
   if L.logout then
     local b = L.logout
@@ -3039,24 +3454,26 @@ end
 UI.layout_ver = 0
 F.invalidate_layout = function()
   UI.layout_ver = (UI.layout_ver or 0) + 1
-  UI.starts_cache, UI.starts_cache_n = {}, 0
+  UI.starts_cache, UI.starts_cache_n = nil, 0
+  UI.metrics_cache, UI.metrics_cache_n = nil, 0
 end
 
 -- Dynamic row height from content: title lines (1-2) + sub-line when
 -- present, with C.ROW_PAD above the title and the same C.ROW_PAD below
 -- the last line, so spacing is equal on top and bottom in every row.
--- Cached per row+kind, keyed by everything the wrap depends on, so
--- a page turn over a 400-series catalog wraps nothing.
-F.row_metrics = function(kind, r)
-  local title, sub = F.row_render(kind, r)
-  local reserve = F.row_reserve(kind, r)
-  local sig = tostring(title) .. '\1' .. tostring(sub)
-    .. '\1' .. reserve .. '\1' .. W
-  local cache = r._metrics
-  if cache and cache[kind] and cache[kind].sig == sig then
-    return cache[kind]
+-- Metrics are retained only for rows actually drawn (a page or
+-- so, capped): retaining them for a whole 400-series catalog was
+-- part of the out-of-memory draw failure. Height-only passes
+-- (page_starts) compute transiently and retain nothing per row.
+F.row_metrics = function(kind, r, retain)
+  local cache = UI.metrics_cache
+  if retain ~= false and cache and cache[r]
+    and cache[r].kind == kind then
+    return cache[r].m
   end
   UI.metrics_computed = (UI.metrics_computed or 0) + 1
+  local title, sub = F.row_render(kind, r)
+  local reserve = F.row_reserve(kind, r)
   local text_w = W - 2 * SIDE - reserve
   local tlines = {}
   wrap_into(tlines, tostring(title or ''), 'medium', text_w)
@@ -3076,48 +3493,49 @@ F.row_metrics = function(kind, r)
     and (6 + line_height('small')) or 0
   local m = {
     title = title, sub = sub, tlines = tlines, text_w = text_w,
-    h = C.ROW_PAD * 2 + title_h + sub_h, sig = sig,
+    h = C.ROW_PAD * 2 + title_h + sub_h,
   }
-  if not cache then cache = {}; r._metrics = cache end
-  cache[kind] = m
+  if retain ~= false then
+    if not cache or (UI.metrics_cache_n or 0) >= 40 then
+      cache, UI.metrics_cache, UI.metrics_cache_n = {}, nil, 0
+      UI.metrics_cache = cache
+    end
+    if not cache[r] then
+      UI.metrics_cache_n = (UI.metrics_cache_n or 0) + 1
+    end
+    cache[r] = { kind = kind, m = m }
+  end
   return m
 end
 
 -- Paginate by accumulated height. Returns array of 1-based start
--- indices per page. Cached per list: the key covers everything
--- pagination depends on (list identity+size, kind, available
--- height -- which folds in header/description/status changes --
--- screen width, and a layout version bumped when star reserves or
--- catalog contents change), so repeat draws and page turns are
--- O(rows on the page), not O(catalog).
+-- indices per page. ONE cache entry (the current list): the old
+-- cache was keyed by list table, which kept every old list (and
+-- its rows) alive. The key covers everything pagination depends
+-- on (list identity+size, kind, available height -- which folds
+-- in header/description/status changes -- screen width, and a
+-- layout version bumped when star reserves or contents change),
+-- so repeat draws and page turns are O(rows on the page).
 F.page_starts = function(items, kind)
   local avail = math.max(60, list_bottom() - list_top())
-  local cache = UI.starts_cache
-  if not cache then cache, UI.starts_cache = {}, {} end
-  local hit = cache[items]
-  if hit and hit.kind == kind and hit.n == #items
-    and hit.avail == avail and hit.w == W
+  local hit = UI.starts_cache
+  if hit and hit.items == items and hit.kind == kind
+    and hit.n == #items and hit.avail == avail and hit.w == W
     and hit.ver == UI.layout_ver then
     return hit.starts
   end
   local starts, used = { 1 }, 0
   for i, r in ipairs(items) do
-    local h = F.row_metrics(kind, r).h
+    local h = F.row_metrics(kind, r, false).h
     if used > 0 and used + h > avail then
       starts[#starts + 1] = i
       used = 0
     end
     used = used + h
   end
-  if (UI.starts_cache_n or 0) > 12 then
-    UI.starts_cache, UI.starts_cache_n = {}, 0
-    cache = UI.starts_cache
-  end
-  if not cache[items] then
-    UI.starts_cache_n = (UI.starts_cache_n or 0) + 1
-  end
-  cache[items] = { kind = kind, n = #items, avail = avail, w = W,
-    ver = UI.layout_ver, starts = starts }
+  UI.starts_cache = { items = items, kind = kind, n = #items,
+    avail = avail, w = W, ver = UI.layout_ver, starts = starts }
+  UI.starts_cache_n = 1
   return starts
 end
 
@@ -3204,15 +3622,28 @@ local function draw_rows(gg, items, page, kind)
   end
 end
 
--- Rail entries: every other letter shown, a dot for each skipped
--- letter (A · C · E ... Y ·). Dots are tappable and jump to their
--- letter. `current` is the section at the top of the page (or the
--- tapped target while its jump is loading).
-F.rail_entries = function()
+-- Rail entries: skip two letters per dot, Z at the end --
+-- A · · D · · G · · J · · M · · P · · S · · V · · Y Z -- with
+-- breathing room at the top and bottom. Dots are tappable and
+-- jump to their skipped letter. `current` is the section at the
+-- top of the page (or the tapped target while its jump loads);
+-- the current letter is bold, a current dot is bigger.
+F.rail_geometry = function()
   local top, bottom = list_top(), list_bottom()
-  local slot = (bottom - top) / 26
+  local pad = C.RAIL_PAD
+  local slot = math.max(8, (bottom - top - 2 * pad) / 26)
+  return top + pad, slot
+end
+F.rail_letter_at = function(y)
+  local top, slot = F.rail_geometry()
+  local i = math.max(1, math.min(26,
+    math.floor((y - top) / slot) + 1))
+  return string.char(string.byte('A') + i - 1)
+end
+F.rail_entries = function()
+  local top, slot = F.rail_geometry()
   local cur = UI.rail_target
-  if not cur then
+  if not cur and #browse_items > 0 then
     local starts = F.page_starts(browse_items, 'browse_list')
     local first = browse_items[starts[math.min(browse_page, #starts)] or 1]
     cur = first and F.browse_initial(first.title) or nil
@@ -3220,9 +3651,10 @@ F.rail_entries = function()
   local entries = {}
   for i = 1, 26 do
     local letter = string.char(string.byte('A') + i - 1)
+    local labeled = (i - 1) % 3 == 0 or letter == 'Z'
     entries[i] = {
       letter = letter,
-      label = (i % 2 == 1) and letter or nil,  -- nil = dot
+      label = labeled and letter or nil,  -- nil = dot
       cx = W - SIDE - 18,
       cy = top + math.floor(slot * (i - 0.5)),
       slot_h = slot,
@@ -3331,24 +3763,28 @@ end
 
 -- Bottom bar, home-screen style: no boxes around icons, every button in
 -- an equal slot spread across the full width, generous tap targets.
--- Text buttons (Preview...) keep a light outline
--- inset in their slot. The current section gets a dot under its icon.
--- Rects are stored on the buttons for tap hit-testing.
+-- Text buttons keep a light outline with proper padding. The
+-- current section gets a dot under its icon. Rects are stored on
+-- the buttons for tap hit-testing. Sub-screens/done: the back
+-- arrow sits further left (its own narrow zone) and everything
+-- else -- pagination, Go to series -- centers in the space left.
 local function draw_buttons(gg)
   local n = #buttons
   if n == 0 then return end
-  -- sub-screens/done: fixed slots (back left) so the back arrow
-  -- stays in its spot whatever else is present
   local fixed = buttons[1] and buttons[1][5] ~= nil
-  local slot = fixed and (W / 3) or (W / n)
-  -- sub-screens: back arrow centered on the pagination row;
-  -- main bar: a little high so the active dot fits below
   local cy = fixed and (BTN_Y + math.floor(BTN_H / 2))
     or (BTN_Y + math.floor(BTN_H / 2) - 4)
   for i, b in ipairs(buttons) do
-    local idx = fixed and b[5] or i
-    local x = math.floor(slot * (idx - 1))
-    local bw = math.floor(slot * idx) - x
+    local x, bw
+    if fixed and b[5] == 1 then
+      x, bw = 0, C.BACK_W
+    elseif fixed then
+      x, bw = C.BACK_W, W - C.BACK_W
+    else
+      local slot = W / n
+      x = math.floor(slot * (i - 1))
+      bw = math.floor(slot * i) - x
+    end
     b.x, b.w = x, bw
     local cx = x + math.floor(bw / 2)
     if b[3] then
@@ -3356,14 +3792,15 @@ local function draw_buttons(gg)
       if b[4] then gg:circle(cx, cy + 26, 4, { fill = true }) end
     else
       local label, fname = b[1], 'medium'
-      if measure(fname, label) > bw - 14 then fname = 'small' end
-      label = fit(label, fname, bw - 14)
+      if measure(fname, label) > bw - 64 then fname = 'small' end
+      label = fit(label, fname, bw - 64)
       local tw = measure(fname, label)
-      local box_w = math.min(bw - 8, math.max(tw + 32, 96))
+      local box_w = math.min(bw - 16, math.max(tw + 56, 120))
       local box_x = cx - math.floor(box_w / 2)
-      gg:rect(box_x, BTN_Y + 8, box_w, BTN_H - 24,
+      gg:rect(box_x, BTN_Y + 10, box_w, BTN_H - 20,
         { line_width = C.RULE_LW })
-      local ty = BTN_Y + 8 + math.floor((BTN_H - 24 - line_height(fname)) / 2)
+      local ty = BTN_Y + 10
+        + math.floor((BTN_H - 20 - line_height(fname)) / 2)
       gg:text(cx - math.floor(tw / 2), ty, label, { font = font(fname) })
     end
   end
@@ -3391,11 +3828,14 @@ page_info = function()
 end
 
 -- Pagination layout, shared by drawing and tap zones:
--- « ‹ [n/m] › » centered, the same C.PAGE_GAP between the page
--- numbers and each arrow set and between arrows, chevron glyphs
--- 10px wide (tap zones stay fat; see tap). Both sides always draw
--- so the strip is symmetric and stable; on a sub-screen's page 1
--- the ‹ is live (it goes back), elsewhere end arrows are no-ops.
+-- « ‹ [n/m] › » where « and » are single tight double-chevron
+-- glyphs. The gap between glyphs is equal everywhere: the
+-- «-to-‹ gap equals the ‹-to-numbers gap (mirrored on the
+-- right) -- not equal spacing between every individual arrow.
+-- Centered on main tabs; on sub-screens centered in the space
+-- left of the back arrow. Both sides always draw so the strip
+-- is symmetric and stable; on a sub-screen's page 1 the ‹ is
+-- live (it goes back), elsewhere end arrows are no-ops.
 F.page_layout = function()
   local page, count = page_info()
   if not page or not count then return nil end
@@ -3403,24 +3843,34 @@ F.page_layout = function()
   local label = page .. '/' .. count
     .. ((screen == 'browse' and not browse_done) and '+' or '')
   local label_w = measure('medium', label)
-  local label_x = math.floor((W - label_w) / 2)
+  local center_x = F.is_sub()
+    and (C.BACK_W + (W - C.BACK_W) / 2) or (W / 2)
+  local label_x = math.floor(center_x - label_w / 2)
   local strip_y = F.page_strip_y()
   local cy = F.is_sub() and (BTN_Y + math.floor(BTN_H / 2))
     or (PAGE_Y + math.floor(C.PAGE_H / 2))
-  local half = 5  -- chevron half-width
-  local step = half + C.PAGE_GAP + half  -- center-to-center
+  local half = 5  -- single chevron half-width (10px glyph)
+  local dbl_half = half + C.PAGE_DOUBLE_DX / 2  -- « glyph half-width
   local prev_cx = label_x - C.PAGE_GAP - half
   local next_cx = label_x + label_w + C.PAGE_GAP + half
+  local jump_prev_cx = prev_cx - half - C.PAGE_GAP - dbl_half
+  local jump_next_cx = next_cx + half + C.PAGE_GAP + dbl_half
+  local d = C.PAGE_DOUBLE_DX / 2
   return {
     page = page, count = count, label = label,
-    label_x = label_x, label_w = label_w,
+    label_x = label_x, label_w = label_w, center_x = center_x,
     label_y = cy - math.floor(line_height('medium') / 2),
     cy = cy, strip_y = strip_y,
     prev_cx = prev_cx, next_cx = next_cx,
-    jump_prev_cx = prev_cx - step,          -- « inner chevron
-    jump_prev_outer_cx = prev_cx - 2 * step, -- « outer chevron
-    jump_next_cx = next_cx + step,          -- » inner chevron
-    jump_next_outer_cx = next_cx + 2 * step, -- » outer chevron
+    jump_prev_cx = jump_prev_cx,  -- « glyph center
+    jump_prev_inner_cx = jump_prev_cx + d,
+    jump_prev_outer_cx = jump_prev_cx - d,
+    jump_next_cx = jump_next_cx,  -- » glyph center
+    jump_next_inner_cx = jump_next_cx - d,
+    jump_next_outer_cx = jump_next_cx + d,
+    -- tap-zone edges at the middle of each glyph gap
+    jump_prev_edge = prev_cx - half - C.PAGE_GAP / 2,
+    jump_next_edge = next_cx + half + C.PAGE_GAP / 2,
     gap = C.PAGE_GAP,
   }
 end
@@ -3428,25 +3878,22 @@ end
 local function draw_page_indicator(gg)
   local L = F.page_layout()
   if not L then return end
-  local flash = UI.flash and UI.flash.screen == screen
-    and UI.flash.dir or nil
-  if flash then
-    -- pressed feedback: box the numbers while the turn lands
-    gg:rect(L.label_x - 8, L.label_y - 4, L.label_w + 16,
-      line_height('medium') + 8, { line_width = C.RULE_LW })
-  end
+  -- pressed state: the tapped control only, thickened -- no box
+  -- around the page numbers (or anything else)
+  local kind = UI.flash and UI.flash.screen == screen
+    and UI.flash.kind or nil
   gg:text(L.label_x, L.label_y, L.label, { font = font('medium') })
   local function chev(cx, dir, pressed)
     local lw = { line_width = pressed and C.ICON_LW or C.PAGE_LW }
     gg:line(cx - dir * 5, L.cy - 9, cx + dir * 5, L.cy, lw)
     gg:line(cx + dir * 5, L.cy, cx - dir * 5, L.cy + 9, lw)
   end
-  chev(L.prev_cx, -1, flash and flash < 0)
-  chev(L.jump_prev_cx, -1, flash and flash < 0)      -- « inner
-  chev(L.jump_prev_outer_cx, -1, flash and flash < 0) -- « outer
-  chev(L.next_cx, 1, flash and flash > 0)
-  chev(L.jump_next_cx, 1, flash and flash > 0)       -- » inner
-  chev(L.jump_next_outer_cx, 1, flash and flash > 0)  -- » outer
+  chev(L.prev_cx, -1, kind == 'prev')
+  chev(L.jump_prev_inner_cx, -1, kind == 'jump_prev')  -- «
+  chev(L.jump_prev_outer_cx, -1, kind == 'jump_prev')
+  chev(L.next_cx, 1, kind == 'next')
+  chev(L.jump_next_inner_cx, 1, kind == 'jump_next')  -- »
+  chev(L.jump_next_outer_cx, 1, kind == 'jump_next')
 end
 
 local function build_buttons()
@@ -3465,25 +3912,23 @@ local function build_buttons()
     end, 'follows', current == 'follows')
     add('Recent', function()
       screen = 'home'
-      UI.recent_offset = nil  -- back to the default day
-      load_recent()
+      -- fresh open: default day, previous day if it is empty
+      load_recent(nil, true)
     end, 'recent', current == 'recent')
     add('Browse', function()
       if screen == 'browse' then  -- re-tap refreshes the list
         F.cancel_pending()
-        browse_items, browse_page, browse_skip = {}, 1, 0
-        browse_done, browse_seen = false, {}
-        UI.browse_all, UI.browse_loading = nil, nil
-        UI.browse_index, UI.browse_index_n = nil, nil
-        if F.invalidate_layout then F.invalidate_layout() end
+        F.free_browse()
       end
       open_browse()
     end, 'browse', current == 'browse')
     add('Search', ask_search, 'search', current == 'search')
     add('Settings', function()
-      -- switching tabs mid-load is allowed: abandon the load
+      -- switching tabs mid-load is allowed: abandon the load;
+      -- leaving Browse frees its catalog
       F.bump_gen()
       F.cancel_pending()
+      F.free_browse()
       UI.loading = nil
       screen = 'settings'
     end, 'settings', current == 'settings')
@@ -3526,7 +3971,7 @@ local function sync_screen()
   W, H = w, h
   BTN_Y = H - BTN_H - 8
   PAGE_Y = BTN_Y - C.PAGE_H
-  measure_cache = {}
+  F.clear_measure_cache()
   if F.invalidate_layout then F.invalidate_layout() end
 end
 
@@ -3603,7 +4048,7 @@ function on_draw(c, gg)
         y = y + lh
       end
     elseif screen == 'done' then
-      draw_body(gg, done_msg or '')
+      F.draw_done(gg)
     elseif screen == 'settings' then
       draw_settings(gg)
     end
@@ -3622,6 +4067,11 @@ function on_draw(c, gg)
     draw_buttons(gg)
   end)
   if not ok then
+    -- draw failure (e.g. not enough memory): shed every cache
+    -- and reset in-progress flags so the next draw / navigation
+    -- works, instead of wedging on the error screen
+    if F.reset_flags then F.reset_flags() end
+    if screen ~= 'browse' then F.free_browse() end
     pcall(function()
       gg:text(8, H - 60, fit('draw ERR ' .. tostring(e), 'small', W - 16),
         { font = font('small') })
@@ -3663,32 +4113,51 @@ end
 -- while that screen may still be loading behind it.
 F.sub_back = function()
   local from = screen
-  if from == 'desc' then screen = desc_back; return true end
+  if from == 'desc' then
+    screen = desc_back
+    desc_pages, desc_page = {}, 1  -- free the description pages
+    return true
+  end
   if not F.is_sub() then return false end
   F.bump_gen()
   F.cancel_pending()
   if UI.loading == from then UI.loading = nil end
   status = nil
   if from == 'preview' then
+    preview_pages, preview_page = {}, 1
+    UI.preview_desc = {}
     screen = menu_back
   elseif from == 'volume' then
+    F.strip_volume_desc(current_vol)
     screen = 'series'
   elseif from == 'series' then
+    -- leaving the series frees its rows/descriptions; reopening
+    -- refetches. Search/Home rows released by a preview/download
+    -- reload on the way back.
+    series_rows, series_page = {}, 1
+    series_desc, series_creator = nil, nil
+    current_vol, menu_part, menu_vol = nil, nil, nil
+    preview_pages, desc_pages = {}, {}
+    F.clear_layout_caches()
     if series_back == 'home' then back_home()
-    elseif series_back == 'browse' then open_browse()  -- resume
+    elseif series_back == 'browse' then open_browse()  -- reloads
+    elseif series_back == 'search' and #search_items == 0
+      and UI.search_term then
+      do_search(UI.search_term)
     else screen = series_back end
+    F.gc()
   end
   return true
 end
 
--- Immediate page-turn feedback: flash the pagination (boxed
--- numbers, thick chevrons on the pressed side) in a light frame
--- first, then land the turn. On Browse -- the slow screen -- the
--- turn itself is deferred a beat via ctx:after so the feedback
--- frame actually paints before the heavier page render; elsewhere
--- the turn applies at once and the flash rides on the new page.
-F.page_feedback = function(dir, apply)
-  local flash = { dir = dir, screen = screen }
+-- Immediate page-turn feedback: thicken ONLY the tapped control
+-- (‹, ›, «, or » -- no box around the numbers), land the turn,
+-- and clear the pressed state after ~1s. On Browse -- the slow
+-- screen -- the turn is deferred a beat via ctx:after so the
+-- feedback frame paints before the heavier page render.
+F.page_feedback = function(dir, apply, kind)
+  local flash = { dir = dir, screen = screen,
+    kind = kind or (dir < 0 and 'prev' or 'next') }
   UI.flash = flash
   refresh()
   if screen == 'browse' and ctx.after then
@@ -3701,9 +4170,14 @@ F.page_feedback = function(dir, apply)
         UI.page_pending = nil
         local queue = UI.page_queue
         UI.page_queue = nil
-        if UI.flash == flash then UI.flash = nil end
         for _, q in ipairs(queue or {}) do
-          if q.gen == UI.gen and q.screen == screen then q.fn() end
+          if q.gen == UI.gen and q.screen == screen then
+            local ok, e = pcall(q.fn)
+            if not ok then
+              F.reset_flags()
+              status = 'Error: ' .. short(e, 60)
+            end
+          end
         end
         refresh()
       end
@@ -3711,40 +4185,62 @@ F.page_feedback = function(dir, apply)
       if not ok then land() end
     end
   else
-    apply()
+    local ok, e = pcall(apply)
+    if not ok then
+      F.reset_flags()
+      status = 'Error: ' .. short(e, 60)
+    end
   end
-  -- no timer to clear the flash: that would cost a second e-ink
-  -- refresh after every page turn. It clears on the next input
-  -- (on_input) or navigation (bump_gen).
+  -- pressed state goes away after about a second
+  if ctx.after then
+    pcall(function()
+      ctx:after(C.FLASH_MS, function()
+        if UI.flash == flash then
+          UI.flash = nil
+          refresh()
+        end
+      end)
+    end)
+  end
 end
 
 -- Pagination tap zones from the drawn layout: fat targets around
--- each arrow set, label halves step. « on page 1 is a no-op (it
+-- each glyph, label halves step. « on page 1 is a no-op (it
 -- does NOT go back); ‹ on page 1 of a sub-screen goes back.
 F.page_tap = function(x)
   local L = F.page_layout()
   if not L then return end
-  local jump_prev_edge = (L.jump_prev_cx + L.prev_cx) / 2
-  local jump_next_edge = (L.next_cx + L.jump_next_cx) / 2
-  if x < jump_prev_edge then F.page_jump(-1)
-  elseif x < W / 2 then page_step(-1)
-  elseif x < jump_next_edge then page_step(1)
+  if x < L.jump_prev_edge then F.page_jump(-1)
+  elseif x < L.center_x then page_step(-1)
+  elseif x < L.jump_next_edge then page_step(1)
   else F.page_jump(1) end
 end
 
 -- Rail tap: skeleton + bold target letter immediately, then the
 -- jump lands a beat later (or when the catalog chunk arrives), so
--- a tap never looks ignored while Browse thinks.
+-- a tap never looks ignored while Browse thinks. A jump failure
+-- clears the loading/target flags: navigation always works.
 F.rail_tap = function(letter)
   UI.rail_target = letter
-  UI.flash = { dir = 0, screen = 'browse' }
   F.set_loading('browse')
   refresh()
   local function apply()
-    if screen ~= 'browse' then return end
-    if F.browse_jump(letter) then
+    if screen ~= 'browse' then
+      UI.rail_target = nil
+      if UI.loading == 'browse' then UI.loading = nil end
+      return
+    end
+    local ok, jumped = pcall(F.browse_jump, letter)
+    if not ok then
       F.clear_loading('browse')
       UI.rail_target = nil
+      F.clear_layout_caches()
+      status = 'Browse jump failed: ' .. short(jumped, 60)
+      F.gc()
+    elseif jumped then
+      F.clear_loading('browse')
+      UI.rail_target = nil
+      F.gc()
     else
       -- catalog still loading: keep the skeleton, ensure the
       -- background load is running; completion lands the jump
@@ -3764,7 +4260,12 @@ F.rail_tap = function(letter)
 end
 
 local function tap(x, y)
-  if epub_job then
+  if (epub_job or UI.dl_pending) and not pending and not busy then
+    -- stale in-progress flag (a download died without cleaning
+    -- up): reset it instead of blocking navigation forever
+    F.reset_flags()
+  end
+  if epub_job or UI.dl_pending then
     -- the one blocking case: navigating away mid-EPUB could
     -- corrupt the half-written file / lose the completion screen
     status = 'EPUB download in progress - wait for it to finish.'
@@ -3775,8 +4276,9 @@ local function tap(x, y)
   -- counter + request cancel); stale replies are ignored.
   if y >= BTN_Y then
     if F.is_sub() then
-      -- bottom row: back arrow left, pagination beside it
-      if x < 120 then status = nil; F.sub_back()
+      -- bottom row: back arrow further left, pagination
+      -- centered in the space that's left
+      if x < C.BACK_W then status = nil; F.sub_back()
       else F.page_tap(x) end
       return
     end
@@ -3842,41 +4344,29 @@ local function tap(x, y)
     elseif x > 2 * W / 3 then
       if cur < 0 then load_recent(cur + 1) end
     else
-      load_recent(F.recent_default_offset())
+      load_recent(nil, true)  -- middle: fresh-open default day
     end
   elseif (screen == 'series' or screen == 'volume') and current_desc()
     and y >= header_bottom() and y < list_top() then
     open_desc()
   elseif screen == 'home' then
     local r = row_at(home_items, home_page, y, 'series_list')
-    if r then open_series(r.id, r.title, 'home', r.desc, r.following) end
+    if r then open_series(r.id, r.title, 'home', r.following, r.slug) end
   elseif screen == 'search' then
     local r = row_at(search_items, search_page, y, 'series_list')
-    if r then open_series(r.id, r.title, 'search', r.desc, r.following) end
+    if r then open_series(r.id, r.title, 'search', r.following, r.slug) end
   elseif screen == 'browse' and x >= W - 52
       and y >= list_top() and y < list_bottom() then
-    local letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
-    local slot = (list_bottom() - list_top()) / #letters
-    local i = math.max(1, math.min(#letters,
-      math.floor((y - list_top()) / slot) + 1))
-    F.rail_tap(letters:sub(i, i))
+    F.rail_tap(F.rail_letter_at(y))  -- dots jump to skipped letters
   elseif screen == 'browse' then
     local r = row_at(browse_items, browse_page, y, 'browse_list')
-    if r then open_series(r.id, r.title, 'browse', r.desc, r.following) end
+    if r then open_series(r.id, r.title, 'browse', r.following, r.slug) end
   elseif screen == 'series' then
     local r = row_at(series_rows, series_page, y, 'series_rows')
     if r and r.kind == 'part' then
       part_tap(r, r.vol_row, 'series', x)
     elseif r then
-      -- open the volume immediately; skeleton rows while parts load
-      current_vol, volume_page, screen = r, 1, 'volume'
-      status = nil
-      if not r.loaded then
-        F.bump_gen()
-        F.cancel_pending()
-        F.set_loading('volume')
-        load_volume_parts(r)
-      end
+      F.open_volume(r)
     end
   elseif screen == 'volume' and current_vol then
     local r = row_at(current_vol.parts_rows or {}, volume_page, y, 'parts')
@@ -3926,7 +4416,8 @@ page_step = function(delta)
     and screen ~= 'browse' then
     return  -- already at the end (Browse may fetch more)
   end
-  F.page_feedback(delta, function() F.page_step_apply(delta) end)
+  F.page_feedback(delta, function() F.page_step_apply(delta) end,
+    delta < 0 and 'prev' or 'next')
 end
 
 F.page_jump = function(dir)
@@ -3942,7 +4433,7 @@ F.page_jump = function(dir)
     elseif screen == 'series' then series_page = target
     elseif screen == 'volume' then volume_page = target
     elseif screen == 'preview' then preview_page = target end
-  end)
+  end, dir < 0 and 'jump_prev' or 'jump_next')
 end
 
 local function go_back()
@@ -3952,6 +4443,7 @@ local function go_back()
     or screen == 'settings' then
     F.bump_gen()
     F.cancel_pending()
+    F.free_browse()
     UI.loading = nil
     if token then back_home() else screen = 'login' end
   else
@@ -3990,7 +4482,10 @@ function on_input(c, ev)
       end
     end
   end)
-  if not ok then status = 'Error: ' .. short(e, 60) end
+  if not ok then
+    if F.reset_flags then F.reset_flags() end
+    status = 'Error: ' .. short(e, 60)
+  end
   refresh()
   return handled
 end
