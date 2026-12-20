@@ -84,6 +84,18 @@
 -- Error/status text stays ~15s. Completion text is spaced lines
 -- with a padded Go to series button; Settings facts wrap within
 -- the margins with more spacing and a maker blurb.
+-- v0.4.3: download-folder choice returns in Settings
+-- (Downloads/Documents/Public; Books stays out, confirmed
+-- unwritable); content fills the freed bottom space on every
+-- page (pagination stays put, equal spacing above it, rows and
+-- preview/description text fill everything above); errors are a
+-- bordered popup overlay with a blank background, an x to close,
+-- and a 20s auto-dismiss (busy/loading stays inline); the
+-- completion screen gets the header back arrow and a centered
+-- Exit app button below the text (Go to series removed); volume
+-- rows keep the full distinguishing title (arc/part included --
+-- Bookworm numbering restarts per arc) and show how many parts
+-- are available.
 -- v0.4.2: back arrow moves to the top-left of the title on
 -- series/volume/preview/description (pagination screen-centers
 -- again, with bigger gaps for fat fingers); Browse rail shows
@@ -113,7 +125,8 @@ local BTN_Y = H - BTN_H - 8   -- nav bar is the bottom-most element
 -- C/UI/F group constants, v0.3.7 state and helpers: the main chunk is
 -- near Lua's 200-local limit, so new names live in these tables.
 local C = {
-  VERSION = '0.4.2',  -- single source; manifest.json must match
+  VERSION = '0.4.3',  -- single source; manifest.json must match
+  FOLDERS = { 'Downloads', 'Documents', 'Public' },  -- Books: unwritable
   PAGE_H = 42,        -- page-indicator strip, ABOVE the nav bar (fat-thumb)
   ROW_PAD = 14,       -- equal padding above title / below sub-line
   ICON_LW = 4,        -- Desktop-weight icon strokes (kept)
@@ -130,10 +143,12 @@ local C = {
   HEAD_BACK_W = 92,   -- fat tap zone for the header back arrow
   BACK_W = 88,        -- bottom back zone (done / settings-login only)
   RAIL_PAD = 20,      -- Browse rail: breathing room at top and bottom
-  STATUS_MS = 15000,  -- error/status text stays ~15s (was 5s)
+  STATUS_MS = 20000,  -- error popup auto-dismisses after 20s
+  CONTENT_GAP = 8,    -- content-to-pagination gap = gap below it
   FLASH_MS = 1000,    -- pressed-state highlight clears after ~1s
 }
 local UI = { downloads = {}, downloaded_parts = {}, preview_desc = {},
+  folder = 'Downloads',  -- chosen EPUB folder (Settings, persisted)
   gen = 0 }  -- navigation generation: stale load replies are ignored
 local F = {}
 local PAGE_Y = BTN_Y - C.PAGE_H
@@ -395,10 +410,18 @@ local function store_remove(name)
   pcall(function() ctx.storage:remove(name) end)
 end
 
+F.valid_folder = function(name)
+  for _, f in ipairs(C.FOLDERS) do
+    if f == name then return true end
+  end
+  return false
+end
+
 local function save_config()
-  -- only the token and display name; never the password
+  -- token, display name, chosen folder; never the password
   store_write('config.txt', 'token=' .. (token or '') .. '\nusername='
-    .. (username or '') .. '\n')
+    .. (username or '') .. '\nfolder=' .. (UI.folder or 'Downloads')
+    .. '\n')
 end
 
 local function load_config()
@@ -408,7 +431,8 @@ local function load_config()
     local k, v = line:match('^([^=]+)=(.*)$')
     if k == 'token' and v ~= '' then token = v
     elseif k == 'username' and v ~= '' then username = v
-    end  -- old folder= lines are ignored: always Downloads now
+    elseif k == 'folder' and F.valid_folder(v) then UI.folder = v
+    end  -- a stale folder=Books line is ignored (unwritable)
   end
 end
 
@@ -1711,15 +1735,37 @@ local function volume_sub(vrow)
   local total = vrow.total_parts
   if #parts > 0 then total = math.max(total or 0, #parts) end
   if not total or total == 0 then return '' end
-  if #parts > 0 then
-    local avail = 0
-    for _, r in ipairs(parts) do if not r.locked then avail = avail + 1 end end
-    if avail < total then
-      return avail .. ' of ' .. total .. (total == 1 and ' part' or ' parts')
-        .. ' available'
+  local head = total .. (total == 1 and ' part' or ' parts')
+  if #parts == 0 then return head end  -- counts unknown yet
+  local avail, expired = 0, 0
+  for _, r in ipairs(parts) do
+    if not r.locked then avail = avail + 1
+    elseif tostring(r.note or ''):match('^expired') then
+      expired = expired + 1
     end
   end
-  return total .. (total == 1 and ' part' or ' parts')
+  if avail >= total then return head .. ' · all available' end
+  if avail > 0 then return head .. ' · ' .. avail .. ' available' end
+  if expired >= #parts then return head .. ' · all expired' end
+  return head .. ' · none available yet'
+end
+
+-- Distinguishing volume label: full title minus the repeated
+-- series prefix (arc/part kept), plus a separate subtitle field
+-- when the API carries one. Shared by rows, EPUB filename/title,
+-- and the completion message so restarted numbering (Bookworm
+-- Part 1 Volume 1 vs Part 2 Volume 1) never collides.
+F.volume_label = function(r)
+  local t = tostring(r.title or '')
+  if series_title ~= '' and t:sub(1, #series_title) == series_title then
+    local rest = t:sub(#series_title + 1):gsub('^%s*[:%-]?%s*', '')
+    if rest ~= '' then t = rest end
+  end
+  if r.subtitle and r.subtitle ~= ''
+      and not t:find(r.subtitle, 1, true) then
+    t = t .. ' · ' .. r.subtitle
+  end
+  return t
 end
 
 -- Bare strings extracted from a raw series/volume object at parse
@@ -1802,6 +1848,14 @@ local function build_series_rows(data, series_id)
         -- volume object and its description are NOT retained
         -- (description is fetched when the volume opens)
         publishing = pub and tostring(pub) or nil,
+        -- bare arc/subtitle string when the API carries one
+        -- separately from the title (distinguishes restarted
+        -- volume numbering); the raw object is never retained
+        subtitle = (function()
+          local s = field(vol, { 'subtitle', 'arc', 'arcTitle',
+            'arc_title', 'partTitle', 'part_title' })
+          return s and tostring(s) or nil
+        end)(),
         owned = field(vol, { 'owned' }) == true or nil,
         creator = F.creator_string(vol),
         cover_url = F.cover_string(vol),
@@ -2390,6 +2444,12 @@ F.reset_flags = function()
 end
 
 local function epub_abort(job, msg)
+  if msg:find('failed writing', 1, true) then
+    -- no silent fallback: say so, and where to switch folders
+    msg = msg .. ' The ' .. job.folder_name
+      .. ' folder may not be writable by this app; you can'
+      .. ' choose another folder in Settings.'
+  end
   if job.started then pcall(function() job.folder:remove(job.target) end) end
   epub_job, busy = nil, nil
   UI.dl_progress, UI.dl_pending, UI.loading = nil, nil, nil
@@ -2420,9 +2480,8 @@ local function epub_finish(job)
     if p.part_id then part_ids[#part_ids + 1] = p.part_id end
   end
   F.record_download(job.volume_id, job.series_id, part_ids)
-  local vnum = job.vol_num
-  done_msg = (vnum and ('Volume ' .. vnum) or 'EPUB')
-    .. ' saved to Downloads'
+  done_msg = (job.vol_label or 'EPUB')
+    .. ' saved to ' .. job.folder_name
     .. (#segs > 0 and ('\n' .. table.concat(segs, ' · ')) or '')
     .. '\nExit the app to open it from your Bookshelf.'
   UI.done_back = job.back_screen or 'volume'
@@ -2555,23 +2614,28 @@ epub_next_part = function(job)
     end)
 end
 
--- Always Downloads: Books was confirmed unwritable on-device and the
--- folder choice was removed. trigger_part marks which row's download
--- icon becomes the progress circle.
+-- Saves to the folder chosen in Settings (Downloads default;
+-- Documents/Public offered, Books never -- confirmed unwritable
+-- on-device). No silent fallback: a write failure is a clear
+-- error popup and the user can switch folders. trigger_part
+-- marks which row's download icon becomes the progress circle.
 local function begin_epub(vol_row, trigger_part, back_screen,
     available, locked, rows)
-  local folder_name = 'Downloads'
+  local folder_name = F.valid_folder(UI.folder) and UI.folder
+    or 'Downloads'
   local okf, folder = pcall(function()
     return ctx.files:folder(folder_name) end)
   if not okf or not folder then
     UI.dl_pending, UI.dl_progress, busy = nil, nil, nil
-    status = 'The Downloads folder is not available to this app.'
+    status = 'The ' .. folder_name .. ' folder is not available'
+      .. ' to this app. You can choose another folder in Settings.'
     return
   end
   local num = volume_number(vol_row)
-  local book_title = num
-    and (series_title .. ' - Volume ' .. num)
-    or (series_title .. ' - ' .. vol_row.title)
+  local vol_label = F.volume_label(vol_row)
+  local book_title = (series_title ~= ''
+      and vol_label:sub(1, #series_title) ~= series_title)
+    and (series_title .. ' - ' .. vol_label) or vol_label
   local target = safe_filename(book_title .. '.epub')
   local function exists(p)
     local ok, v = pcall(function() return folder:exists(p) end)
@@ -2599,6 +2663,7 @@ local function begin_epub(vol_row, trigger_part, back_screen,
   local job = {
     folder = folder, folder_name = folder_name,
     vol_row = vol_row, volume_id = vol_row.volume_id, vol_num = num,
+    vol_label = vol_label,
     trigger_part = trigger_part, back_screen = back_screen or screen,
     series_id = vol_row.series_id or series_id_current,
     target = target, started = false, offset = 0,
@@ -2944,7 +3009,8 @@ end
 -- title shifts right past it and wraps in the width left
 -- between the back arrow and the top-right action icon.
 F.header_left_reserve = function()
-  return (F.is_sub and F.is_sub()) and C.HEAD_BACK_DX or 0
+  return (F.has_header_back and F.has_header_back())
+    and C.HEAD_BACK_DX or 0
 end
 F.header_back_cx = function() return SIDE + 18 end
 
@@ -3082,12 +3148,12 @@ local function draw_recent_strip(gg)
     { line_width = C.RULE_LW })
 end
 
--- The status/busy line gets its own reserved band above the button bar:
--- the list area shrinks to fit above it, so status text can never render
--- over list rows (it did, over the last rows, in v0.2.0).
--- Transient status/error text stays ~15s (was 5s: errors vanished
--- before they could be read). A status describing an ongoing
--- operation (busy/pending/download) is never cleared.
+-- Errors/status are a popup overlay: bordered box, blank
+-- background, drawn over the content (which fills the freed
+-- bottom space), x to close, auto-dismiss after 20s. Busy/
+-- loading text stays inline in its band above the pagination.
+-- A status describing an ongoing operation (busy/pending/
+-- download) is never auto-cleared.
 F.status_watch = function()
   if not status or status == '' or busy or pending or epub_job
     or UI.dl_pending then
@@ -3109,13 +3175,53 @@ F.status_watch = function()
   end)
 end
 
+-- inline busy/loading lines only; status goes to the popup
 local function status_lines()
-  local line = busy or status
-  if not line then return {} end
+  if not busy then return {} end
   local wrapped = {}
-  wrap_into(wrapped, line, 'small', W - 2 * SIDE)
+  wrap_into(wrapped, busy, 'small', W - 2 * SIDE)
   while #wrapped > 3 do table.remove(wrapped) end
   return wrapped
+end
+
+-- Popup geometry, shared by drawing and the x tap target.
+-- Anchored just above the pagination strip (main tabs) or the
+-- bottom row (sub-screens/done/settings/login).
+F.popup_layout = function()
+  if not status or status == '' or busy then return nil end
+  local main = screen == 'home' or screen == 'search'
+    or screen == 'browse'
+  local anchor = main and PAGE_Y or BTN_Y
+  local pad, close_w = 16, 52
+  local w = W - 2 * SIDE
+  local lines = {}
+  wrap_into(lines, status, 'small', w - pad * 2 - close_w)
+  while #lines > 5 do table.remove(lines) end
+  local lh = line_height('small') + 2
+  local h = pad * 2 + #lines * lh - 2
+  return {
+    x = SIDE, y = anchor - 12 - h, w = w, h = h, pad = pad,
+    lines = lines, lh = lh,
+    close = { x = SIDE + w - close_w, y = anchor - 12 - h,
+      w = close_w, h = 56 },
+  }
+end
+
+F.draw_popup = function(gg)
+  local P = F.popup_layout()
+  if not P then return end
+  gg:rect(P.x, P.y, P.w, P.h, { fill = true, color = 0 })
+  gg:rect(P.x, P.y, P.w, P.h, { line_width = C.HEAD_LW })
+  local y = P.y + P.pad
+  for _, l in ipairs(P.lines) do
+    gg:text(P.x + P.pad, y, l, { font = font('small') })
+    y = y + P.lh
+  end
+  local cx = P.close.x + math.floor(P.close.w / 2)
+  local cy = P.y + 28
+  local lw = { line_width = C.ICON_LW }
+  gg:line(cx - 9, cy - 9, cx + 9, cy + 9, lw)
+  gg:line(cx + 9, cy - 9, cx - 9, cy + 9, lw)
 end
 
 -- Sub-screens (series/volume/preview/description) carry their
@@ -3126,17 +3232,24 @@ F.is_sub = function()
   return screen == 'series' or screen == 'volume'
     or screen == 'preview' or screen == 'desc'
 end
+-- header back arrow: sub-screens plus the completion screen
+F.has_header_back = function()
+  return F.is_sub() or screen == 'done'
+end
 F.page_strip_y = function()
   return F.is_sub() and BTN_Y or PAGE_Y
 end
 
--- The list ends above the status band, which sits above the page
--- strip / bottom row.
+-- Content fills everything above the pagination: pagination
+-- stays at its height, with the same spacing above it as below
+-- it (CONTENT_GAP, the strip's bottom margin), and rows/text
+-- fill the rest. Only the inline busy band still reserves room;
+-- status is a popup overlay and reserves nothing.
 local function list_bottom()
   local base = F.page_strip_y()
   local n = #status_lines()
-  if n == 0 then return base - C.LIST_GAP end
-  return base - C.LIST_GAP - 16 - n * (line_height('small') + 2)
+  if n == 0 then return base - C.CONTENT_GAP end
+  return base - C.CONTENT_GAP - 16 - n * (line_height('small') + 2)
 end
 
 -- description shown at the top of the series / volume screens: up to 5
@@ -3214,7 +3327,8 @@ local function open_desc()
   desc_title = screen == 'volume' and current_vol.title or series_title
   desc_back = screen
   local lh = line_height('medium') + 6
-  local per = math.max(4, math.floor((BTN_Y - header_bottom() - 48) / lh))
+  local per = math.max(4, math.floor(
+    (BTN_Y - C.CONTENT_GAP - header_bottom() - 22) / lh))
   local lines = {}
   for para in (d .. '\n\n'):gmatch('(.-)\n\n') do
     if #lines > 0 then lines[#lines + 1] = '' end
@@ -3238,14 +3352,7 @@ end
 -- 1 Part 3"), so every row looked identical with the part number cut off.
 local function row_label(r)
   if r.kind == 'vol' then
-    local n = tostring(r.title or ''):match('[Vv]olume%s*(%d+)')
-    if n then return 'Volume ' .. n end
-    local t = tostring(r.title or '')
-    if series_title ~= '' and t:sub(1, #series_title) == series_title then
-      t = t:sub(#series_title + 1):gsub('^%s*[:%-]%s*', '')
-      if t ~= '' then return t end
-    end
-    return r.title
+    return F.volume_label(r)
   elseif r.kind == 'part' then
     local n = tostring(r.title or ''):match('[Pp]art%s*(%d+)') or r.num
     local label = n and ('Part ' .. n) or tostring(r.title or '')
@@ -3274,7 +3381,7 @@ end
 -- wrapped body text that stops above the status band / button bar
 local function draw_body(gg, text)
   local y = header_bottom() + 30
-  local bottom = list_bottom() - 12
+  local bottom = list_bottom()
   for para in (tostring(text or '') .. '\n\n'):gmatch('(.-)\n\n') do
     local lines = {}
     wrap_into(lines, para:gsub('%s+', ' '), 'medium', W - 2 * SIDE)
@@ -3288,22 +3395,42 @@ local function draw_body(gg, text)
 end
 
 -- Completion screen: each segment on its own spaced line(s),
--- spread down the page instead of one dense paragraph.
-F.draw_done = function(gg)
+-- then a centered Exit app button below the text (leaving to
+-- open the book is the useful action here). Back arrow is
+-- top-left in the header like everywhere else; no bottom bar.
+-- One layout function feeds drawing and tap hit-testing.
+F.done_layout = function()
   local y = header_bottom() + 56
-  local bottom = list_bottom() - 12
+  local lines = {}
   for seg in (tostring(done_msg or '') .. '\n'):gmatch('(.-)\n') do
     if seg ~= '' then
-      local lines = {}
-      wrap_into(lines, seg, 'medium', W - 2 * SIDE)
-      for _, l in ipairs(lines) do
-        if y + line_height('medium') > bottom then return end
-        gg:text(SIDE, y, l, { font = font('medium') })
+      local wrapped = {}
+      wrap_into(wrapped, seg, 'medium', W - 2 * SIDE)
+      for _, l in ipairs(wrapped) do
+        lines[#lines + 1] = { text = l, x = SIDE, y = y }
         y = y + line_height('medium') + 8
       end
       y = y + 30  -- clear space between segments
     end
   end
+  local bw, bh = 220, 64
+  return {
+    lines = lines,
+    exit = { x = math.floor((W - bw) / 2), y = y + 6, w = bw, h = bh },
+  }
+end
+
+F.draw_done = function(gg)
+  local L = F.done_layout()
+  for _, l in ipairs(L.lines) do
+    gg:text(l.x, l.y, l.text, { font = font('medium') })
+  end
+  local b = L.exit
+  gg:rect(b.x, b.y, b.w, b.h, { line_width = C.RULE_LW })
+  local tw = measure('medium', 'Exit app')
+  gg:text(b.x + math.floor((b.w - tw) / 2),
+    b.y + math.floor((b.h - line_height('medium')) / 2), 'Exit app',
+    { font = font('medium') })
 end
 
 -- Settings body: facts wrapped within the margins (the middle
@@ -3314,8 +3441,10 @@ end
 local function settings_layout()
   local width = W - 2 * SIDE
   local lh = line_height('small')
+  local folder = F.valid_folder(UI.folder) and UI.folder
+    or 'Downloads'
   local facts = {
-    'EPUBs save to the Downloads folder.',
+    'EPUBs save to the ' .. folder .. ' folder.',
     'Open them from your Bookshelf in the regular reader.',
     'Logging out removes the login token.',
   }
@@ -3331,7 +3460,21 @@ local function settings_layout()
     end
     y = y + 20  -- space between facts
   end
-  local logout = token and { x = SIDE, y = y + 12, w = 220, h = 64 }
+  -- download-folder choice: Downloads / Documents / Public
+  -- (Books confirmed unwritable on-device, never offered).
+  -- Selected folder gets the thick border + filled dot.
+  lines[#lines + 1] = { text = 'Save EPUBs to:', x = SIDE, y = y }
+  y = y + lh + 14
+  local folder_buttons = {}
+  local bw = math.floor((width - 24) / 3)
+  for i, name in ipairs(C.FOLDERS) do
+    folder_buttons[#folder_buttons + 1] = {
+      name = name, selected = name == folder,
+      x = SIDE + (i - 1) * (bw + 12), y = y, w = bw, h = 64,
+    }
+  end
+  y = y + 64
+  local logout = token and { x = SIDE, y = y + 28, w = 220, h = 64 }
     or nil
   -- About footer, anchored above the nav bar
   local footer_texts = {
@@ -3352,6 +3495,8 @@ local function settings_layout()
     lines = lines,
     footer = footer,
     logout = logout,
+    folder = folder,
+    folder_buttons = folder_buttons,
   }
 end
 
@@ -3359,6 +3504,20 @@ local function draw_settings(gg)
   local L = settings_layout()
   for _, l in ipairs(L.lines) do
     gg:text(l.x, l.y, l.text, { font = font('small') })
+  end
+  for _, b in ipairs(L.folder_buttons) do
+    gg:rect(b.x, b.y, b.w, b.h,
+      { line_width = b.selected and C.HEAD_LW or C.RULE_LW })
+    local fname = measure('medium', b.name) > b.w - 16
+      and 'small' or 'medium'
+    local tw = measure(fname, b.name)
+    gg:text(b.x + math.floor((b.w - tw) / 2),
+      b.y + math.floor((b.h - line_height(fname)) / 2) - 6,
+      b.name, { font = font(fname) })
+    if b.selected then
+      gg:circle(b.x + math.floor(b.w / 2), b.y + b.h - 14, 4,
+        { fill = true })
+    end
   end
   if L.logout then
     local b = L.logout
@@ -3597,8 +3756,7 @@ local function draw_rows(gg, items, page, kind)
     local y = list_top()
     local div_end = screen == 'browse' and (W - SIDE - 44)
       or (W - SIDE)
-    for _ = 1, 6 do
-      if y + 72 > list_bottom() then break end
+    while y + 72 <= list_bottom() do
       gg:rect(SIDE, y + C.ROW_PAD,
         math.floor((W - 2 * SIDE) * 0.72), 16, { line_width = 2 })
       gg:rect(SIDE, y + C.ROW_PAD + 26,
@@ -3826,7 +3984,7 @@ end
 -- Back arrow top-left of the title on sub-screens, vertically
 -- centered with the title block like the action icon.
 F.draw_header_back = function(gg)
-  if not F.is_sub() then return end
+  if not F.has_header_back() then return end
   draw_icon(gg, 'back', F.header_back_cx(), F.header_icon_cy())
 end
 
@@ -3836,8 +3994,8 @@ end
 -- current section gets a dot under its icon. Rects are stored on
 -- the buttons for tap hit-testing. Sub-screens/done: the back
 -- arrow sits further left (its own narrow zone) and everything
--- else (Go to series) centers in the space left. Sub-screens
--- have no bottom buttons at all: back is in the header.
+-- Sub-screens/done have no bottom buttons: back is in
+-- the header, Exit app sits below the completion text.
 local function draw_buttons(gg)
   local n = #buttons
   if n == 0 then return end
@@ -4015,10 +4173,8 @@ local function build_buttons()
     -- no bottom buttons: back arrow top-left in the header,
     -- action icon top-right, pagination screen-centered below
   elseif screen == 'done' then
-    add('Back', function() screen = UI.done_back or 'volume' end,
-      'back', nil, 1)
-    add('Go to series', function() screen = 'series' end, nil, nil, 3)
-  -- (done/settings-login keep their fixed slots)
+    -- no bottom bar: header back arrow + Exit app below the text
+  -- (settings-login keeps its fixed slots)
   elseif screen == 'settings' then
     if token then
       main_bar('settings')  -- Log out lives above the bar (draw_settings)
@@ -4134,6 +4290,7 @@ function on_draw(c, gg)
     draw_page_indicator(gg)
     build_buttons()
     draw_buttons(gg)
+    F.draw_popup(gg)  -- error popup overlays everything
   end)
   if not ok then
     -- draw failure (e.g. not enough memory): shed every cache
@@ -4329,6 +4486,14 @@ F.rail_tap = function(letter)
 end
 
 local function tap(x, y)
+  -- popup x closes it, even mid-download (fat target)
+  local P = F.popup_layout()
+  if P and x >= P.close.x and x < P.close.x + P.close.w
+      and y >= P.close.y and y < P.close.y + P.close.h then
+    status = nil
+    UI.status_seen = nil
+    return
+  end
   if (epub_job or UI.dl_pending) and not pending and not busy then
     -- stale in-progress flag (a download died without cleaning
     -- up): reset it instead of blocking navigation forever
@@ -4372,10 +4537,18 @@ local function tap(x, y)
     return
   end
   -- header back arrow, top-left of the title, fat target
-  if F.is_sub() and x < C.HEAD_BACK_W
+  if F.has_header_back() and x < C.HEAD_BACK_W
       and y < header_bottom() + 6 then
     status = nil
-    F.sub_back()
+    if screen == 'done' then screen = UI.done_back or 'volume'
+    else F.sub_back() end
+    return
+  end
+  if screen == 'done' then
+    local b = F.done_layout().exit
+    if x >= b.x and x < b.x + b.w and y >= b.y and y < b.y + b.h then
+      pcall(function() ctx:quit() end)
+    end
     return
   end
   -- header action icon (follow star / download), fat target
@@ -4404,13 +4577,21 @@ local function tap(x, y)
     end
   elseif screen == 'settings' then
     local L = settings_layout()
+    for _, fb in ipairs(L.folder_buttons) do
+      if x >= fb.x and x < fb.x + fb.w
+          and y >= fb.y and y < fb.y + fb.h then
+        UI.folder = fb.name
+        save_config()  -- persisted across restarts
+        status = nil
+        return
+      end
+    end
     local b = L.logout
     if b and x >= b.x and x < b.x + b.w and y >= b.y and y < b.y + b.h then
       status = nil
       log_out()
       return
     end
-    -- no folder choice anymore: always Downloads
   elseif screen == 'home' and home_mode == 'recent'
     and y >= recent_strip_y() and y < recent_strip_y() + C.DAY_STRIP_H then
     local cur = UI.recent_offset or F.recent_default_offset()

@@ -1,4 +1,4 @@
-# J-Novel Club prepub reader — Xteink Licorice InkApp (v0.4.2)
+# J-Novel Club prepub reader — Xteink Licorice InkApp (v0.4.3)
 
 Unofficial InkApp for the Xteink X4 Pro / X4 Classic on stock XTOS Licorice
 firmware. It logs into **your own** J-Novel Club account and downloads
@@ -7,9 +7,10 @@ read in the regular stock reader. Manga is not supported (publisher DRM).
 
 InkApps cannot launch the stock reader — the firmware's `ctx.reader` API
 exposes reading statistics only, with no open-book capability — so the
-flow is download-then-open: the app saves the EPUB to the Downloads
-folder (Books was confirmed unwritable by InkApps on-device), and you
-exit the app and open it from your Bookshelf.
+flow is download-then-open: the app saves the EPUB to the folder you
+choose in Settings — Downloads (default), Documents, or Public; Books
+was confirmed unwritable by InkApps on-device — and you exit the app
+and open it from your Bookshelf.
 
 Browse your followed series, recent releases by day, the full catalog
 (A-Z jump rail), or search; preview a part's first five pages in-app;
@@ -25,6 +26,24 @@ decisions by jpazer, with on-device testing on the Xteink X4 Pro.
 
 ## What it does
 
+- v0.4.3: **feedback round.** The download-folder choice is back
+  in Settings — Downloads / Documents / Public (never Books,
+  confirmed unwritable), persisted, with the Settings fact line
+  and completion message naming the chosen folder; a write
+  failure is a clear error with no silent fallback. Content now
+  fills the bottom space freed by moving the navigation into the
+  header: pagination stays at its height with the same spacing
+  above it as below, and rows/preview/description text fill
+  everything above (more rows per page). Errors are a little
+  popup — bordered box, blank background, drawn over the content,
+  an x to close, auto-dismissing after 20 seconds; busy/loading
+  text stays inline. The completion screen gets the header
+  top-left back arrow and a centered Exit app button below the
+  text (Go to series removed). Volume rows keep the full
+  distinguishing title — arc/part included, since numbering
+  restarts per arc (Ascendance of a Bookworm showed Volume 1, 2, 3
+  then Volume 1, 2 again) — and show availability: "8 parts ·
+  1 available", "all available", or "all expired".
 - v0.4.2: **feedback round.** The back arrow moves to the
   top-left of the title on series/volume/preview/description
   screens (title shifts right, download/star stays top-right),

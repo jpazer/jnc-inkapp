@@ -97,7 +97,9 @@ __TEST = { crc32=crc32, safe_filename=safe_filename, clean_part_xhtml=clean_part
   browse_letter_index=F.browse_letter_index, sub_back=F.sub_back,
   rail_tap=F.rail_tap, page_tap=F.page_tap,
   get_gen=function() return UI.gen end,
-  get_folder=function() return 'Downloads' end,
+  get_folder=function() return UI.folder end,
+  popup_layout=F.popup_layout, done_layout=F.done_layout,
+  volume_label=F.volume_label, valid_folder=F.valid_folder,
   get_done=function() return done_msg end,
   get_screen=function() return screen end,
   set_state=function(t)
@@ -136,6 +138,8 @@ __TEST = { crc32=crc32, safe_filename=safe_filename, clean_part_xhtml=clean_part
     if t.series_desc ~= nil then
       series_desc = t.series_desc or nil end
     if t.done_msg ~= nil then done_msg = t.done_msg end
+    if t.folder ~= nil then UI.folder = t.folder end
+    if t.busy ~= nil then busy = t.busy end
   end,
   set_buttons=function(labels)
     buttons = {}
@@ -179,6 +183,7 @@ ctx = {
   clock = { now = function() return {epoch_sec=1766188800} end },
   json = {}, budget = { extend = function() end },
   invalidate = function() end,
+  quit = function() QUIT_CALLS = (QUIT_CALLS or 0) + 1 end,
   net = { keep_wifi = function() end,
     request = function(self, opts, cb)
       REQUESTS[#REQUESTS + 1] = opts.url
@@ -284,7 +289,7 @@ vol_row = rows[1]
 assert vol_row.kind == 'vol' and len(list(vol_row.parts_rows.values())) == 3
 # series rows are volumes only; parts live inside the volume row
 assert len(list(rows.values())) == 1, [r.kind for r in rows.values()]
-assert vol_row.sub == '2 of 3 parts available', vol_row.sub
+assert vol_row.sub == '3 parts \u00b7 2 available', vol_row.sub
 # row labels lead with the distinguishing info, not the repeated full title
 assert T.row_label(vol_row) == 'Volume 1', T.row_label(vol_row)
 labels = [T.row_label(r) for r in vol_row.parts_rows.values()]
@@ -440,7 +445,8 @@ for labels in label_sets:
         assert x + len(t) * 9 <= 480, (labels, x, t)
 print("button slots OK")
 
-# --- status band never overlaps list rows (mocked full draw)
+# --- v0.4.3: status is a popup overlay; content fills the freed
+# bottom space instead of shrinking for a status band
 T.set_series('Test Series', 'SER-1', agg.series)
 rows = T.build_series_rows(agg, 'SER-1')
 long_status = ('Saved Downloads/The Villainess Speaks Not - Volume 1.epub '
@@ -462,11 +468,22 @@ G.on_draw(None, gg)
 status_ys = [y for (x, y, t) in rec['texts'] if t.startswith('Saved Downloads')]
 row_ys = [y for (x, y, t) in rec['texts'] if t.startswith('Part ')]
 assert status_ys and row_ys, rec['texts']
-assert len(row_ys) == 6, row_ys  # list shrank to fit above the status band
-assert max(row_ys) + 28 <= min(status_ys), (row_ys, status_ys)
-# and the bottom row (back + pagination) is below the status text
-assert max(status_ys) + 22 <= 716, status_ys
-print("status band OK: rows end", max(row_ys), "status starts", min(status_ys))
+assert len(row_ys) == 7, row_ys  # rows fill to 8px above pagination
+P = T.popup_layout()
+assert P is not None and P.y + P.h == 716 - 12, (P.y, P.h)
+# popup box: white fill + border, drawn over the last rows
+fills = [r for r, o in zip(rec['rects'], rec['rect_opts'])
+         if o is not None and getattr(o, 'fill', None)
+         and getattr(o, 'color', None) == 0]
+assert (P.x, P.y, P.w, P.h) in fills, fills
+assert (P.x, P.y, P.w, P.h) in rec['rects'], rec['rects']
+assert min(status_ys) > P.y and max(status_ys) < P.y + P.h
+# x close target is fat and clears the popup
+assert P.close.w >= 48 and P.close.h >= 48
+T.tap(P.close.x + 10, P.close.y + 10)
+assert T.get_status() is None and T.popup_layout() is None
+print("popup overlay + content fill OK: rows", len(row_ys),
+      "popup y", P.y)
 
 # --- preview text extraction: paragraphs, headings, entities, image marker
 paras = list(T.xhtml_to_paragraphs(part1).values())
@@ -493,7 +510,7 @@ def button_labels():
     return [b[1] for b in T.get_buttons().values()]
 
 def press(label):
-    if label == 'Back' and T.is_sub():
+    if label == 'Back' and (T.is_sub() or T.get_screen() == 'done'):
         T.tap(40, 40)  # header back arrow, top-left of the title
         return
     T.build_buttons()
@@ -1208,7 +1225,10 @@ assert T.get_screen() == 'preview', (T.get_screen(), T.get_status())
 press('Back'); assert T.get_screen() == 'volume'
 press('Back'); assert T.get_screen() == 'series'
 srows2, spage2 = T.get_series()
-assert [(T.row_label(r), r.sub) for r in srows2.values()] == snapshot
+# labels identical; Volume 1's sub gained its available count
+# once its parts loaded (v0.4.3), Volume 2 untouched
+assert [(T.row_label(r), r.sub) for r in srows2.values()] == [
+    (snapshot[0][0], '8 parts \u00b7 all available'), snapshot[1]]
 assert spage2 == 1
 tap_row(2)  # Volume 2
 assert T.get_screen() == 'volume'
@@ -1224,7 +1244,9 @@ T.load_volume_parts(vol)
 T.load_volume_parts(vol)
 assert len(list(vol.parts_rows.values())) == 8
 srows3, _ = T.get_series()
-assert [(T.row_label(r), r.sub) for r in srows3.values()] == snapshot
+assert [(T.row_label(r), r.sub) for r in srows3.values()] == [
+    (snapshot[0][0], '8 parts \u00b7 all available'),
+    (snapshot[1][0], '2 parts \u00b7 all available')]
 print("navigation regression OK:", snapshot)
 
 # --- v0.3.6: Browse subtitle gone, next-page crash fixed, Log out
@@ -1284,47 +1306,70 @@ T.open_browse()
 assert 'Browse failed' in (T.get_status() or ''), T.get_status()
 print("browse fetch error path OK:", T.get_status())
 
-# Settings: NO folder choice; Log out above the nav bar
+# Settings: folder choice returns (Downloads/Documents/Public,
+# never Books); Log out above the nav bar
 lua.execute("STORAGE = {}; REFUSE_FOLDERS = {}; FOLDERS = {}")
-T.set_state(lua.table(screen='settings', status='', token='tok'))
+T.set_state(lua.table(screen='settings', status='', token='tok',
+                      folder='Downloads'))
 gg, rec = mock_gg(); G.on_draw(None, gg)
 texts = [(x, y, t) for (x, y, t) in rec['texts']]
-for label in ('Download folder', 'Books', 'Documents', 'Public'):
-    assert not any(t == label for (x, y, t) in texts), (label, texts)
+for label in ('Downloads', 'Documents', 'Public'):
+    assert any(t == label for (x, y, t) in texts), (label, texts)
+assert not any(t == 'Books' for (x, y, t) in texts), texts
 assert any(t == 'Log out' for (x, y, t) in texts), texts
 assert any('Downloads folder' in t for (x, y, t) in texts), texts
 L = T.settings_layout()
+assert [b.name for b in L.folder_buttons.values()] == \
+    ['Downloads', 'Documents', 'Public']
 assert L.logout.y + L.logout.h <= 674, (L.logout.y, L.logout.h)
 assert button_labels() == MAIN_LABELS, button_labels()
-print("settings (no folder choice) OK")
-# old config folder=Books is ignored; downloads always go to Downloads
-lua.execute("STORAGE['config.txt'] = 'token=tok\\nusername=Kinri\\nfolder=Books\\n'")
-T.load_config()
+print("settings folder choice OK")
+# tapping Documents selects + persists it; fact line follows
+doc_btn = list(L.folder_buttons.values())[1]
+T.tap(doc_btn.x + 10, doc_btn.y + 10)
+assert T.get_folder() == 'Documents', T.get_folder()
+assert 'folder=Documents' in (G.STORAGE['config.txt'] or '')
+gg, rec = mock_gg(); G.on_draw(None, gg)
+assert any('Documents folder' in t for (x, y, t) in rec['texts'])
+# download lands in Documents; completion text reflects it
 T.set_series('Test Series', 'SER-1', agg.series)
 R['https://labs.j-novel.club/embed/v2/PRT-1/data.xhtml'] = resp(part1)
 R['https://labs.j-novel.club/embed/v2/PRT-2/data.xhtml'] = resp(part2)
 lua.execute("FILES = {}; FOLDERS = {}")
 T.start_epub(vol_row)
 assert T.get_screen() == 'done', T.get_status()
-assert 'saved to Downloads' in T.get_done(), T.get_done()
-assert list(G.FILES.keys()) == ['Test Series - Volume 1.epub']
-assert list(G.FOLDERS.keys()) == [], list(G.FOLDERS.keys())
-T.save_config()
-assert 'folder=' not in (G.STORAGE['config.txt'] or '')
-print("always Downloads, old folder config ignored OK")
+assert 'saved to Documents' in T.get_done(), T.get_done()
+assert list(G.FILES.keys()) == [], list(G.FILES.keys())
+assert list(G.FOLDERS['Documents'].keys()) == \
+    ['Test Series - Volume 1.epub']
+print("download to chosen folder OK")
+# stale config folder=Books is ignored (unwritable, never offered)
+T.set_state(lua.table(folder='Downloads'))
+lua.execute("STORAGE['config.txt'] = 'token=tok\\nusername=Kinri\\nfolder=Books\\n'")
+T.load_config()
+assert T.get_folder() == 'Downloads', T.get_folder()
+# persisted folder survives a config reload
+lua.execute("STORAGE['config.txt'] = 'token=tok\\nusername=Kinri\\nfolder=Public\\n'")
+T.load_config()
+assert T.get_folder() == 'Public', T.get_folder()
+T.set_state(lua.table(folder='Downloads'))
+print("folder persistence OK")
 # no write-probe anywhere
 assert '.jnovel-write-test' not in src
-# Downloads unwritable -> clear error, nothing saved
-T.set_state(lua.table(screen='volume', status=''))
-before = sorted(G.FILES.keys())
-lua.execute("REFUSE_WRITES = {Downloads=true}")
+# chosen folder unwritable -> clear error popup, no silent fallback
+T.set_state(lua.table(screen='volume', status='', folder='Documents'))
+lua.execute("FILES = {}; FOLDERS = {}")
+lua.execute("REFUSE_WRITES = {Documents=true}")
 T.start_epub(vol_row)
 assert T.get_screen() == 'volume', T.get_screen()
-assert 'failed writing to Downloads' in T.get_status(), T.get_status()
+assert 'failed writing to Documents' in T.get_status(), T.get_status()
 assert 'Nothing was saved' in T.get_status(), T.get_status()
-assert sorted(G.FILES.keys()) == before, list(G.FILES.keys())
+assert 'choose another folder in Settings' in T.get_status()
+assert list(G.FILES.keys()) == []  # NOT silently saved to Downloads
+assert T.popup_layout() is not None
 lua.execute("REFUSE_WRITES = {}")
-print("Downloads write-failure error OK:", T.get_status())
+T.set_state(lua.table(folder='Downloads', status=''))
+print("folder write-failure error OK:", T.get_status())
 # Log out tap still works
 T.set_state(lua.table(screen='settings', status='', token='tok'))
 L = T.settings_layout()
@@ -1381,7 +1426,7 @@ starts = list(T.page_starts(mixed, 'series_list').values())
 heights = [84 if i % 2 == 0 else 56 for i in range(20)]
 expect, used, first = [1], 0, 1
 for i, h in enumerate(heights, 1):
-    if used and used + h > 558:  # list area 96..654 (gap above strip)
+    if used and used + h > 570:  # list area 96..666 (8px above strip)
         expect.append(i); used = 0
     used += h
 assert starts == expect, (starts, expect)
@@ -1674,27 +1719,31 @@ gg, rec = mock_gg(); G.on_draw(None, gg)
 assert '1/5' in [t for (x, y, t) in rec['texts']]
 print("double-arrow page jump OK")
 
-# completion: Go to series + back to pre-download screen
+# completion: header back arrow, centered Exit app below text,
+# no bottom bar / Go to series
 T.set_series('Test Series', 'SER-1', agg.series)
 rows = T.build_series_rows(agg, 'SER-1')
 R['https://labs.j-novel.club/embed/v2/PRT-1/data.xhtml'] = resp(part1)
 R['https://labs.j-novel.club/embed/v2/PRT-2/data.xhtml'] = resp(part2)
-lua.execute("FILES = {}")
+lua.execute("FILES = {}; QUIT_CALLS = 0")
 T.set_state(lua.table(screen='volume', status='', current_vol=rows[1],
-                      volume_page=1))
+                      volume_page=1, folder='Downloads'))
 tap_row(1, x=T.part_icon_x('download'))
 assert T.get_screen() == 'done', (T.get_screen(), T.get_status())
-assert button_labels() == ['Back', 'Go to series'], button_labels()
-press('Go to series')
-assert T.get_screen() == 'series'
-# download again from volume, back returns to volume
-T.set_state(lua.table(screen='volume', status='', current_vol=rows[1],
-                      volume_page=1))
-tap_row(1, x=T.part_icon_x('download'))
-assert T.get_screen() == 'done'
-press('Back')
+assert button_labels() == [], button_labels()
+gg, rec = mock_gg(); G.on_draw(None, gg)
+assert any(t == 'Exit app' for (x, y, t) in rec['texts']), rec['texts']
+assert not any(t == 'Go to series' for (x, y, t) in rec['texts'])
+L = T.done_layout()
+assert L.exit.x == (480 - L.exit.w) // 2  # centered
+assert L.exit.y > max(l.y for l in L.lines.values())  # below text
+# tapping Exit app quits (pcall-guarded ctx:quit)
+T.tap(L.exit.x + 10, L.exit.y + 10)
+assert G.QUIT_CALLS == 1, G.QUIT_CALLS
+# header back arrow returns to pre-download screen
+T.tap(40, 40)
 assert T.get_screen() == 'volume', T.get_screen()
-print("completion Go to series / true back OK")
+print("completion Exit app / header back OK")
 
 # download progress circle replaces the tapped icon mid-download
 lua.execute("DEFER = true; FILES = {}")
@@ -1726,7 +1775,7 @@ T.set_state(lua.table(screen='home', status='Some error happened',
 T.UI.status_seen = None
 gg, rec = mock_gg(); G.on_draw(None, gg)
 calls = list(G.AFTER_CALLS.values())
-assert len(calls) == 1 and calls[0].ms == 15000, calls
+assert len(calls) == 1 and calls[0].ms == 20000, calls
 calls[0].cb()
 assert T.get_status() is None
 print("status auto-clear OK")
@@ -2238,11 +2287,16 @@ for fact in ('EPUBs save to the Downloads folder.',
 assert 'pair-programming' not in joined  # long blurb gone in-app
 for (x, y, t) in body:  # nothing clips at the right edge
     assert x >= 24 and x + len(t) * 9 <= 456, (x, y, t)
-fact_ys = [y for (x, y, t) in body if t != 'Log out'
+fact_ys = [y for (x, y, t) in body
+           if t not in ('Log out', 'Save EPUBs to:', 'Downloads',
+                        'Documents', 'Public')
            and not t.startswith(('Version', 'Developed', 'Built'))]
 assert all(b - a >= 30 for a, b in zip(fact_ys, fact_ys[1:])), fact_ys
 logout_y = [y for (x, y, t) in rec['texts'] if t == 'Log out']
-assert logout_y and logout_y[0] > fact_ys[-1] + 22, (logout_y, fact_ys)
+folder_ys = [y for (x, y, t) in rec['texts']
+             if t in ('Downloads', 'Documents', 'Public')]
+assert logout_y and folder_ys and logout_y[0] > folder_ys[0] + 64, \
+    (logout_y, folder_ys)
 L = T.settings_layout()
 assert L.logout.y + L.logout.h <= 674
 footer = list(L.footer.values())
@@ -2664,7 +2718,7 @@ for i in range(600):
 assert T.get_measure_cache_n() <= 400, T.get_measure_cache_n()
 print("measure cache capped OK:", T.get_measure_cache_n())
 
-# --- 8. error/status stays ~15s
+# --- 8. error popup auto-dismisses after 20s
 lua.execute("""
 AFTER3 = {}
 ctx.after = function(self, ms, cb)
@@ -2676,14 +2730,14 @@ T.set_state(lua.table(screen='home', status='Preview failed: HTTP 403',
                       home_page=1))
 T.UI.status_seen = None
 gg, rec = mock_gg(); G.on_draw(None, gg)
-calls = [c for c in G.AFTER3.values() if c.ms == 15000]
+calls = [c for c in G.AFTER3.values() if c.ms == 20000]
 assert len(calls) == 1, [c.ms for c in G.AFTER3.values()]
 calls[0].cb()
 assert T.get_status() is None
 lua.execute("ctx.after = nil; AFTER3 = {}")
-print("error status 15s OK")
+print("error popup 20s OK")
 
-# --- 9. completion: spaced separate lines, padded Go to series
+# --- 9. completion: spaced separate lines, Exit app below text
 T.set_series('Test Series', 'SER-1', agg.series)
 T.set_state(lua.table(screen='done', status='',
                       done_msg='Volume 1 saved to Downloads\n'
@@ -2691,19 +2745,18 @@ T.set_state(lua.table(screen='done', status='',
                                'Exit the app to open it from your Bookshelf.'))
 gg, rec = mock_gg(); G.on_draw(None, gg)
 segs = [(x, y, t) for (x, y, t) in rec['texts']
-        if t.startswith(('Volume 1 saved', 'Parts 1-2', 'Exit the app'))]
+        if t.startswith(('Volume 1 saved', 'Parts 1-2', 'Exit the app to'))]
 assert len(segs) == 3, rec['texts']
 assert segs[1][1] - segs[0][1] >= 56, segs  # spread, separate lines
 assert segs[2][1] - segs[1][1] >= 56, segs
-btns = list(T.get_buttons().values())
-assert [b[1] for b in btns] == ['Back', 'Go to series']
-assert btns[0].x == 0 and btns[0].w == 88  # back further left
-assert btns[1].x == 88 and btns[1].w == 392  # remaining space
-box = [r for r in rec['rects'] if r[1] >= 716][0]
-label_w = len('Go to series') * 11
-assert box[2] >= label_w + 56, box  # proper padding
-assert abs((box[0] + box[2] / 2) - 284) <= 1, box  # centered in remainder
-print("completion spaced lines + Go to series padding OK:", segs, box)
+assert list(T.get_buttons().values()) == []  # no bottom bar
+L = T.done_layout()
+box = (L.exit.x, L.exit.y, L.exit.w, L.exit.h)
+assert box in rec['rects'], rec['rects']
+assert box[0] + box[2] / 2 == 240  # screen-centered
+assert box[1] > segs[2][1] + 28  # below the text, not bottom-anchored
+assert any(t == 'Exit app' for (x, y, t) in rec['texts'])
+print("completion spaced lines + Exit app OK:", segs, box)
 
 # --- 10. settings wrap/spacing/footer (also covered above)
 L = T.settings_layout()
@@ -2811,18 +2864,102 @@ T.set_state(lua.table(screen='settings', status='', token='<redacted>'))
 L = T.settings_layout()
 footer = list(L.footer.values())
 assert [l.text for l in footer] == [
-    'Version 0.4.2', 'Developed by jpazer',
+    'Version 0.4.3', 'Developed by jpazer',
     'Built in conjunction with Muse (Meta AI)'], \
     [l.text for l in footer]
-assert T.C.VERSION == '0.4.2'
+assert T.C.VERSION == '0.4.3'
 assert footer[0].y > L.logout.y + L.logout.h
 assert footer[-1].y + 22 <= 716  # above nav
 gg, rec = mock_gg(); G.on_draw(None, gg)
 texts = [t for (x, y, t) in rec['texts']]
-for t in ('Version 0.4.2', 'Developed by jpazer',
+for t in ('Version 0.4.3', 'Developed by jpazer',
           'Built in conjunction with Muse (Meta AI)'):
     assert t in texts, texts
 assert not any('pair-programming' in t for t in texts)
 print("settings About footer OK")
+
+
+# ================= v0.4.3 =================
+lua.execute("ctx.after = nil; DEFER = false; REFUSE_WRITES = {}")
+T.set_state(lua.table(status='', folder='Downloads'))
+
+# --- 1. volume rows: arc-distinguishing titles + available counts
+bookworm = lua.eval("""{series={id='SER-BW',title='Ascendance of a Bookworm',type='NOVEL'},
+ volumes={
+  {volume={id='BW-1',title='Ascendance of a Bookworm: Part 1 Volume 1',totalParts=8,publishing='2026-06-20T00:00:00Z'},
+   parts={{id='BW1P1',title='x Part 1',launch='2025-11-01T00:00:00Z',preview=true}}},
+  {volume={id='BW-2',title='Ascendance of a Bookworm: Part 1 Volume 2',totalParts=8,publishing='2026-06-20T00:00:00Z'},parts={}},
+  {volume={id='BW-3',title='Ascendance of a Bookworm: Part 2 Volume 1',totalParts=10,publishing='2020-03-20T00:00:00Z'},
+   parts={{id='BW3P1',title='x Part 1',launch='2019-11-01T00:00:00Z',preview=false},
+          {id='BW3P2',title='x Part 2',launch='2019-11-08T00:00:00Z',preview=false}}},
+  {volume={id='BW-4',title='Ascendance of a Bookworm: Part 2 Volume 2',totalParts=2,publishing='2026-06-20T00:00:00Z'},
+   parts={{id='BW4P1',title='x Part 1',launch='2025-11-01T00:00:00Z',preview=true},
+          {id='BW4P2',title='x Part 2',launch='2025-11-08T00:00:00Z',preview=true}}},
+  {volume={id='BW-5',title='Ascendance of a Bookworm: Volume 9',subtitle='Side Stories',totalParts=3,publishing='2026-06-20T00:00:00Z'},parts={}},
+  {volume={id='BW-6',title='Ascendance of a Bookworm: Volume 10',totalParts=4,publishing='2026-06-20T00:00:00Z'},
+   parts={{id='BW6P1',title='x Part 1',launch='2999-01-01T00:00:00Z',preview=false}}}}}""")
+T.set_series('Ascendance of a Bookworm', 'SER-BW', bookworm.series)
+bw = list(T.build_series_rows(bookworm, 'SER-BW').values())
+labels = [T.row_label(r) for r in bw]
+assert labels == ['Part 1 Volume 1', 'Part 1 Volume 2',
+                  'Part 2 Volume 1', 'Part 2 Volume 2',
+                  'Volume 9 \u00b7 Side Stories', 'Volume 10'], labels
+assert len(set(labels)) == len(labels)  # no indistinguishable rows
+subs = [r.sub for r in bw]
+assert subs == ['8 parts \u00b7 1 available', '8 parts',
+                '10 parts \u00b7 all expired',
+                '2 parts \u00b7 all available', '3 parts',
+                '4 parts \u00b7 none available yet'], subs
+# bare rows: subtitle is a string, no raw volume object retained
+assert bw[4].subtitle == 'Side Stories' and bw[4].volume is None
+print("bookworm arc labels + available counts OK:", labels, subs)
+
+# --- 2. content fills freed bottom space; pagination unmoved,
+# equal 8px spacing above it
+T.set_state(lua.table(screen='volume', status='', current_vol=bw[0],
+                      volume_page=1))
+assert T.list_bottom() == 716 - 8, T.list_bottom()
+T.set_state(lua.table(screen='home', status='', home_mode='follows'))
+assert T.list_bottom() == 674 - 8, T.list_bottom()  # above page strip
+# busy still reserves its inline band; status (popup) does not
+T.set_state(lua.table(screen='volume', status='some error', busy=False))
+assert T.list_bottom() == 708
+T.set_state(lua.table(busy='Loading parts...'))
+assert T.list_bottom() < 708, T.list_bottom()
+assert T.popup_layout() is None  # no popup while busy
+T.set_state(lua.table(busy=False, status=''))
+print("content fill / pagination spacing OK")
+
+# --- 3. popup: bordered blank-background overlay, x, 20s
+assert T.C.STATUS_MS == 20000
+T.set_state(lua.table(screen='home', status='Browse failed: boom'))
+P = T.popup_layout()
+assert P is not None and P.x == 24 and P.w == 432
+assert P.y + P.h == 674 - 12  # above pagination strip
+gg, rec = mock_gg(); G.on_draw(None, gg)
+assert (P.x, P.y, P.w, P.h) in rec['rects']
+fills = [r for r, o in zip(rec['rects'], rec['rect_opts'])
+         if o is not None and getattr(o, 'fill', None)
+         and getattr(o, 'color', None) == 0]
+assert (P.x, P.y, P.w, P.h) in fills  # blank background
+x_lines = [sh for sh in rec['shapes'] if sh[0] == 'line'
+           and sh[1] > P.close.x and sh[2] < P.y + 56]
+assert len(x_lines) >= 2, x_lines  # the x
+T.tap(P.close.x + 26, P.close.y + 28)
+assert T.get_status() is None
+print("popup overlay/x OK")
+
+# --- 4. folder choice: only Downloads/Documents/Public valid
+assert [T.valid_folder(f) for f in
+        ('Downloads', 'Documents', 'Public', 'Books', 'Nope')] == \
+    [True, True, True, False, False]
+L = T.settings_layout()
+assert [b.name for b in L.folder_buttons.values()] == \
+    ['Downloads', 'Documents', 'Public']
+T.set_state(lua.table(screen='settings', status='', folder='Public'))
+gg, rec = mock_gg(); G.on_draw(None, gg)
+assert any('Public folder' in t for (x, y, t) in rec['texts'])
+T.set_state(lua.table(folder='Downloads', status=''))
+print("folder choice set OK")
 
 print("ALL TESTS PASSED")
