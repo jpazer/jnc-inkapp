@@ -1,5 +1,8 @@
 # Changelog
 
+## v0.4.9
+- Availability line counts parts that exist, not the planned total: "7 available · ongoing", "1 of 10 available · completed" (series row + volume header)
+
 ## v0.4.8
 - Newest rail: 26 spots like A-Z (+ / 24 dots / -)
 - Browse pagination current/total-known, + while more may exist

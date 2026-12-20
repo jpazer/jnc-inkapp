@@ -109,7 +109,7 @@ __TEST = { crc32=crc32, safe_filename=safe_filename, clean_part_xhtml=clean_part
   volume_label=F.volume_label, valid_folder=F.valid_folder,
   header_layout=F.header_layout,
   current_header_layout=F.current_header_layout,
-  count_parts=F.count_parts, count_availability=F.count_availability,
+  count_parts=F.count_parts, avail_line=F.avail_line, count_availability=F.count_availability,
   prefetch_volume_descs=F.prefetch_volume_descs,
   series_background=F.series_background,
   trim_volume_descs=F.trim_volume_descs,
@@ -322,7 +322,7 @@ vol_row = rows[1]
 assert vol_row.kind == 'vol' and len(list(vol_row.parts_rows.values())) == 3
 # series rows are volumes only; parts live inside the volume row
 assert len(list(rows.values())) == 1, [r.kind for r in rows.values()]
-assert vol_row.sub == '3 parts \u00b7 2 available', vol_row.sub
+assert vol_row.sub == '2 of 3 available \u00b7 completed', vol_row.sub
 # row labels lead with the distinguishing info, not the repeated full title
 assert T.row_label(vol_row) == 'Volume 1', T.row_label(vol_row)
 labels = [T.row_label(r) for r in vol_row.parts_rows.values()]
@@ -1240,8 +1240,8 @@ srows = list(srows.values())
 assert [r.kind for r in srows] == ['vol', 'vol'], [r.kind for r in srows]
 # v0.4.4: aggregate carried NO parts, so availability counts are
 # fetched per volume (counts only, part rows stripped)
-assert [r.sub for r in srows] == ['8 parts \u00b7 all available',
-                                  '2 parts \u00b7 all available'], \
+assert [r.sub for r in srows] == ['8 available \u00b7 completed',
+                                  '2 available \u00b7 completed'], \
     [r.sub for r in srows]
 assert all(len(list(r.parts_rows.values())) == 0 for r in srows)
 assert [r.avail_count for r in srows] == [8, 2]
@@ -1292,8 +1292,8 @@ T.load_volume_parts(vol)
 assert len(list(vol.parts_rows.values())) == 8
 srows3, _ = T.get_series()
 assert [(T.row_label(r), r.sub) for r in srows3.values()] == [
-    (snapshot[0][0], '8 parts \u00b7 all available'),
-    (snapshot[1][0], '2 parts \u00b7 all available')]
+    (snapshot[0][0], '8 available \u00b7 completed'),
+    (snapshot[1][0], '2 available \u00b7 completed')]
 print("navigation regression OK:", snapshot)
 
 # --- v0.3.6: Browse subtitle gone, next-page crash fixed, Log out
@@ -2911,15 +2911,15 @@ T.set_state(lua.table(screen='settings', status='', token='<redacted>'))
 L = T.settings_layout()
 footer = list(L.footer.values())
 assert [l.text for l in footer] == [
-    'Version 0.4.8', 'Developed by jpazer',
+    'Version 0.4.9', 'Developed by jpazer',
     'Built in conjunction with Muse (Meta AI)'], \
     [l.text for l in footer]
-assert T.C.VERSION == '0.4.8'
+assert T.C.VERSION == '0.4.9'
 assert footer[0].y > L.logout.y + L.logout.h
 assert footer[-1].y + 22 <= 716  # above nav
 gg, rec = mock_gg(); G.on_draw(None, gg)
 texts = [t for (x, y, t) in rec['texts']]
-for t in ('Version 0.4.8', 'Developed by jpazer',
+for t in ('Version 0.4.9', 'Developed by jpazer',
           'Built in conjunction with Muse (Meta AI)'):
     assert t in texts, texts
 assert not any('pair-programming' in t for t in texts)
@@ -2953,10 +2953,10 @@ assert labels == ['Part 1 Volume 1', 'Part 1 Volume 2',
                   'Volume 9 \u00b7 Side Stories', 'Volume 10'], labels
 assert len(set(labels)) == len(labels)  # no indistinguishable rows
 subs = [r.sub for r in bw]
-assert subs == ['8 parts \u00b7 1 available', '8 parts',
-                '10 parts \u00b7 all expired',
-                '2 parts \u00b7 all available', '3 parts',
-                '4 parts \u00b7 none available yet'], subs
+assert subs == ['1 available \u00b7 ongoing', '8 parts',
+                '0 of 2 available \u00b7 all expired',
+                '2 available \u00b7 completed', '3 parts',
+                '0 of 1 available \u00b7 ongoing'], subs
 # bare rows: subtitle is a string, no raw volume object retained
 assert bw[4].subtitle == 'Side Stories' and bw[4].volume is None
 print("bookworm arc labels + available counts OK:", labels, subs)
@@ -3016,8 +3016,8 @@ print("folder choice set OK")
 # ================= v0.4.4 =================
 lua.execute("ctx.after = nil; DEFER = false; REFUSE_WRITES = {}")
 T.UI.title_expanded = None; T.UI.title_expanded_key = None
-assert T.C.VERSION == '0.4.8'
-assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.8'
+assert T.C.VERSION == '0.4.9'
+assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.9'
 
 # --- 1. availability bug: series reply has volumes+totalParts but
 # NO parts (aggregate failed -> /volumes fallback). Counts are
@@ -3044,8 +3044,8 @@ R['https://labs.j-novel.club/app/v2/volumes/VOL-Y/parts?limit=100&format=json'] 
          'launch': '2019-11-01T00:00:00Z'} for i in range(1, 4)]}))
 T.open_series('SER-X', 'X Series', 'home', False)
 xrows = list(T.get_series()[0].values())
-assert [r.sub for r in xrows] == ['8 parts \u00b7 1 available',
-                                  '3 parts \u00b7 all expired'], \
+assert [r.sub for r in xrows] == ['1 of 8 available \u00b7 completed',
+                                  '0 of 3 available \u00b7 all expired'], \
     [r.sub for r in xrows]
 assert [r.avail_count for r in xrows] == [1, 0]
 assert all(len(list(r.parts_rows.values())) == 0 for r in xrows)  # stripped
@@ -3227,7 +3227,7 @@ assert 'folder=Public' in (G.STORAGE['config.txt'] or '')
 T.set_state(lua.table(folder='Downloads', status=''))
 footer = list(T.settings_layout().footer.values())
 assert [l.text for l in footer] == [
-    'Version 0.4.8', 'Developed by jpazer',
+    'Version 0.4.9', 'Developed by jpazer',
     'Built in conjunction with Muse (Meta AI)']
 print("settings radios/bookshelf/centered logout OK")
 
@@ -3278,8 +3278,8 @@ print("no rail drag code OK")
 # ================= v0.4.5 =================
 lua.execute("ctx.after = nil; DEFER = false; REFUSE_WRITES = {}")
 T.UI.title_expanded = None; T.UI.title_expanded_key = None
-assert T.C.VERSION == '0.4.8'
-assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.8'
+assert T.C.VERSION == '0.4.9'
+assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.9'
 
 # --- 1. popup centered on screen (busy + error), x still closes
 T.set_state(lua.table(screen='home', status='', home_mode='follows',
@@ -3640,8 +3640,8 @@ assert 'Ring Series' in body_texts, body_texts
 print("completion series in body OK:", done.splitlines()[:2])
 
 # ================= v0.4.7 =================
-assert T.C.VERSION == '0.4.8'
-assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.8'
+assert T.C.VERSION == '0.4.9'
+assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.9'
 lua.execute("ctx.after = nil; DEFER = false")
 
 # --- 1. popup padding roomier
@@ -3878,8 +3878,8 @@ assert T.get_screen() == 'login'
 print("logout clears account caches OK")
 
 # ================= v0.4.7 =================
-assert T.C.VERSION == '0.4.8'
-assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.8'
+assert T.C.VERSION == '0.4.9'
+assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.9'
 lua.execute("ctx.after = nil; DEFER = false")
 
 # --- 1. Recent sub-lines keep arc/part prefix
@@ -4013,8 +4013,8 @@ print("skeleton grey OK:", T.C.SKELETON_COLOR)
 
 
 # ================= v0.4.8 =================
-assert T.C.VERSION == '0.4.8'
-assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.8'
+assert T.C.VERSION == '0.4.9'
+assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.9'
 lua.execute("ctx.after = nil; DEFER = false")
 
 # --- 1. Newest rail: 26 spots, evenly spaced fractions
@@ -4163,5 +4163,34 @@ seeded48 = T.seed_follow_updates(lua.table_from([
         update_part_id='PRT-HEIR')]))
 assert list(seeded48.values())[0].sub == ''
 print("followed sub-lines survive cache/refresh OK")
+
+# ================= v0.4.9 =================
+assert T.C.VERSION == '0.4.9'
+assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.9'
+# availability counts existing parts, not planned totalParts
+assert T.avail_line(7, 7, 10, 0) == '7 available \u00b7 ongoing'
+assert T.avail_line(1, 10, 10, 0) == '1 of 10 available \u00b7 completed'
+assert T.avail_line(10, 10, 10, 0) == '10 available \u00b7 completed'
+assert T.avail_line(1, 7, 10, 0) == '1 of 7 available \u00b7 ongoing'
+assert T.avail_line(0, 10, 10, 10) == '0 of 10 available \u00b7 all expired'
+assert T.avail_line(3, 3, None, 0) == '3 available'
+# series row + volume header agree (Little Miss Slime Master case)
+slime = lua.eval("""{series={id='SER-SL',title='Little Miss Slime Master',type='NOVEL'},
+ volumes={{volume={id='SL-1',title='Little Miss Slime Master: Volume 1',totalParts=10,
+   publishing='2027-01-15T00:00:00Z'},
+  parts={{id='SLP1',title='x Part 1',launch='2025-11-13T00:00:00Z',preview=true},
+         {id='SLP2',title='x Part 2',launch='2025-11-13T00:00:00Z',preview=true},
+         {id='SLP3',title='x Part 3',launch='2025-11-20T00:00:00Z',preview=true},
+         {id='SLP4',title='x Part 4',launch='2025-11-27T00:00:00Z',preview=true},
+         {id='SLP5',title='x Part 5',launch='2025-12-04T00:00:00Z',preview=true},
+         {id='SLP6',title='x Part 6',launch='2025-12-11T00:00:00Z',preview=true},
+         {id='SLP7',title='x Part 7',launch='2025-12-18T00:00:00Z',preview=true}}}}}""")
+T.set_series('Little Miss Slime Master', 'SER-SL', slime.series)
+sl = list(T.build_series_rows(slime, 'SER-SL').values())[0]
+assert sl.sub == '7 available \u00b7 ongoing', sl.sub
+T.set_state(lua.table(screen='volume', status='', current_vol=sl, volume_page=1))
+htitle, hsub = T.current_header()
+assert hsub == '7 available \u00b7 ongoing', hsub
+print("availability line ongoing/completed OK")
 
 print("ALL TESTS PASSED")

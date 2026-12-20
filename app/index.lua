@@ -84,6 +84,11 @@
 -- Error/status text stays ~15s. Completion text is spaced lines
 -- with a padded Go to series button; Settings facts wrap within
 -- the margins with more spacing and a maker blurb.
+-- v0.4.9: availability line counts parts that EXIST, not the
+-- planned totalParts (a still-releasing volume showed "10 parts
+-- · 7 available" when only 7 parts existed): "7 available ·
+-- ongoing", "1 of 10 available · completed", same wording on
+-- the series row and the volume header.
 -- v0.4.8: Newest rail has as many spots as the A-Z rail (26:
 -- + / 24 dots / -); Browse pagination is current/total-known
 -- with a + while more may exist, the total growing as windows
@@ -181,7 +186,7 @@ local BTN_Y = H - BTN_H - 8   -- nav bar is the bottom-most element
 -- C/UI/F group constants, v0.3.7 state and helpers: the main chunk is
 -- near Lua's 200-local limit, so new names live in these tables.
 local C = {
-  VERSION = '0.4.8',  -- single source; manifest.json must match
+  VERSION = '0.4.9',  -- single source; manifest.json must match
   AVAIL_TTL = 4 * 3600,  -- availability count cache lifetime (sec)
   POPUP_PAD = 24,     -- roomier popup padding (was 16)
   DESC_LINES = 5,     -- fixed description reserve, in small lines
@@ -2580,12 +2585,34 @@ end
 -- fallback), so rows showed a bare "8 parts" with no
 -- available/expired suffix: that missing-parts path is what the
 -- count fetch fills in.
+-- Availability line, shared by the series row and the volume
+-- header. Counts parts that EXIST (counted), not the planned
+-- totalParts: a still-releasing volume planned at 10 with 7
+-- parts out reads "7 available · ongoing", not "10 parts · 7
+-- available". Partial availability keeps the denominator:
+-- "1 of 10 available · completed". All released = completed;
+-- counted below the planned total = ongoing. No planned total
+-- known: no state word (never guess completed).
+F.avail_line = function(avail, counted, planned, expired)
+  if not counted or counted == 0 then return '' end
+  local state = ''
+  if planned and planned > 0 then
+    state = counted < planned and ' · ongoing' or ' · completed'
+  end
+  if avail >= counted then
+    return avail .. ' available' .. state
+  end
+  if avail == 0 and expired and expired >= counted then
+    return '0 of ' .. counted .. ' available · all expired'
+  end
+  return avail .. ' of ' .. counted .. ' available' .. state
+end
+
 local function volume_sub(vrow)
   local parts = vrow.parts_rows or {}
-  local total = vrow.total_parts
-  if #parts > 0 then total = math.max(total or 0, #parts) end
-  if not total or total == 0 then return '' end
-  local head = total .. (total == 1 and ' part' or ' parts')
+  local planned = vrow.total_parts
+  if #parts > 0 then planned = math.max(planned or 0, #parts) end
+  if not planned or planned == 0 then return '' end
   local avail, expired, counted = vrow.avail_count,
     vrow.expired_count, vrow.counted_parts
   if avail == nil and #parts > 0 then
@@ -2597,13 +2624,11 @@ local function volume_sub(vrow)
       end
     end
   end
-  if avail == nil then return head end  -- counts not fetched yet
-  if avail >= total then return head .. ' · all available' end
-  if avail > 0 then return head .. ' · ' .. avail .. ' available' end
-  if counted and counted > 0 and (expired or 0) >= counted then
-    return head .. ' · all expired'
+  if avail == nil then
+    -- counts not fetched yet: planned total is all we know
+    return planned .. (planned == 1 and ' part' or ' parts')
   end
-  return head .. ' · none available yet'
+  return F.avail_line(avail, counted or planned, planned, expired)
 end
 
 -- Count readable/expired parts in a raw parts list WITHOUT
@@ -4416,13 +4441,16 @@ local function current_header()
   elseif screen == 'series' then
     return series_title, ''  -- follow state is the star button, not a subtitle
   elseif screen == 'volume' and current_vol then
-    local avail, total = 0, #(current_vol.parts_rows or {})
+    local avail, expired = 0, 0
+    local counted = #(current_vol.parts_rows or {})
     for _, r in ipairs(current_vol.parts_rows or {}) do
-      if not r.locked then avail = avail + 1 end
+      if not r.locked then avail = avail + 1
+      elseif tostring(r.note or ''):match('^expired') then
+        expired = expired + 1
+      end
     end
     return current_vol.title,
-      avail .. ' of ' .. total .. (total == 1 and ' part' or ' parts')
-      .. ' readable'
+      F.avail_line(avail, counted, current_vol.total_parts, expired)
   elseif screen == 'preview' and menu_part then
     -- series on line 1, volume on line 2 under "Part N preview"
     -- (each truncated to fit; page count is in the pagination)
