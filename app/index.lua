@@ -84,6 +84,16 @@
 -- Error/status text stays ~15s. Completion text is spaced lines
 -- with a padded Go to series button; Settings facts wrap within
 -- the margins with more spacing and a maker blurb.
+-- v0.4.7: Browse holds ONE 10-page window at a time (the whole
+-- catalog in memory crashed paging deep): the next window is
+-- fetched when requested or prefetched on reaching the last
+-- loaded page, earlier windows are refetched when paging back,
+-- rail jumps scan window by window discarding as they go, and
+-- pagination shows the current page only. Browse sort toggle
+-- A-Z / Newest (server sort; Newest rail is + / dots / - for
+-- catalog fractions). Recent sub-lines keep the arc/part prefix
+-- ("Arc 2 Volume 1 Part 14"). Settings radios tighter still;
+-- skeleton lines are faint grey.
 -- v0.4.6: popup padding roomier; series/volume description
 -- space is reserved at a fixed height with skeleton lines while
 -- it loads, so rows never shift under a tap when the text
@@ -162,7 +172,7 @@ local BTN_Y = H - BTN_H - 8   -- nav bar is the bottom-most element
 -- C/UI/F group constants, v0.3.7 state and helpers: the main chunk is
 -- near Lua's 200-local limit, so new names live in these tables.
 local C = {
-  VERSION = '0.4.6',  -- single source; manifest.json must match
+  VERSION = '0.4.7',  -- single source; manifest.json must match
   AVAIL_TTL = 4 * 3600,  -- availability count cache lifetime (sec)
   POPUP_PAD = 24,     -- roomier popup padding (was 16)
   DESC_LINES = 5,     -- fixed description reserve, in small lines
@@ -179,6 +189,9 @@ local C = {
   HEAD_LW = 3,        -- header/title divider stays thicker
   LIST_GAP = 20,      -- breathing room: last row -> pagination strip
   DAY_STRIP_H = 56,   -- Recent day-selector strip height
+  BROWSE_PAGES = 10,  -- Browse window size, in pages (memory bound)
+  BROWSE_STRIP_H = 48, -- Browse sort-toggle strip height
+  SKELETON_COLOR = 6, -- faint grey (0=white, 15=black); thin too
   PAGE_LW = 2,        -- pagination chevrons: thinner than icon strokes
   PAGE_GAP = 28,      -- equal gap between glyphs: «-to-‹ and ‹-to-label
                       -- (bigger for fat fingers; pagination centers)
@@ -194,6 +207,9 @@ local C = {
 }
 local UI = { downloads = {}, downloaded_parts = {}, preview_desc = {},
   folder = 'Downloads',  -- chosen EPUB folder (Settings, persisted)
+  browse_sort = 'AZ',    -- Browse order: 'AZ' | 'NEWEST' (persisted)
+  browse_base_page = 1,  -- global page of the loaded Browse window
+  browse_start_skip = 0, -- catalog offset of the window's first item
   gen = 0 }  -- navigation generation: stale load replies are ignored
 local F = {}
 local PAGE_Y = BTN_Y - C.PAGE_H
@@ -235,11 +251,11 @@ local menu_back = 'series'  -- screen the preview returns to
 local preview_pages = {}  -- paginated preview: list of line lists, <= PREVIEW_PAGES
 local preview_page = 1
 local preview_capped = false  -- true when the part continues past the preview
-local browse_items = {}   -- all novel series, chunked from /series
-local browse_page = 1
-local browse_skip = 0     -- next /series skip to fetch
-local browse_done = false -- API said lastPage
-local browse_seen = {}    -- series ids already in browse_items
+local browse_items = {}   -- ONE 10-page window of novel series
+local browse_page = 1     -- GLOBAL page (window base + local page - 1)
+local browse_skip = 0     -- catalog offset just past the window
+local browse_done = false -- nothing past the loaded window
+local browse_seen = {}    -- series ids in the loaded window
 local browse_post_failed = false  -- SeriesQuery POST rejected; use GET
 local series_desc = nil   -- description carried from the tapped row, if any
 local series_following = nil  -- true/false when known, nil unknown
@@ -285,10 +301,13 @@ F.free_browse = function()
   browse_items, browse_seen = {}, {}
   browse_page, browse_skip, browse_done = 1, 0, false
   browse_post_failed = false
+  UI.browse_base_page, UI.browse_start_skip = 1, 0
+  UI.browse_windows, UI.browse_total_pages = nil, nil
+  UI.browse_next_window, UI.browse_prefetching = nil, nil
   UI.browse_all, UI.browse_loading, UI.browse_letter = nil, nil, nil
-  UI.browse_wait = nil
+  UI.browse_wait, UI.browse_fraction = nil, nil
   UI.browse_index, UI.browse_index_n, UI.browse_index_items = nil, nil, nil
-  UI.rail_target = nil
+  UI.rail_target, UI.rail_target_frac = nil, nil
   F.clear_layout_caches()
   if had then F.gc() end
 end
@@ -468,7 +487,7 @@ local function save_config()
   -- token, display name, chosen folder; never the password
   store_write('config.txt', 'token=' .. (token or '') .. '\nusername='
     .. (username or '') .. '\nfolder=' .. (UI.folder or 'Downloads')
-    .. '\n')
+    .. '\nbrowse_sort=' .. (UI.browse_sort or 'AZ') .. '\n')
 end
 
 local function load_config()
@@ -479,6 +498,8 @@ local function load_config()
     if k == 'token' and v ~= '' then token = v
     elseif k == 'username' and v ~= '' then username = v
     elseif k == 'folder' and F.valid_folder(v) then UI.folder = v
+    elseif k == 'browse_sort' and (v == 'AZ' or v == 'NEWEST') then
+      UI.browse_sort = v
     end  -- a stale folder=Books line is ignored (unwritable)
   end
 end
@@ -1168,7 +1189,7 @@ local function series_row(sr, for_matching)
   local latest = field(sr, { 'latestPart', 'lastPart', 'latest_part' })
   if type(latest) == 'table' then
     local lt = title_of(latest)
-    upd = lt:match('([Vv]olume%s*%d+.*)$') or lt:match('([Pp]art%s*%d+.*)$')
+    upd = F.event_what and F.event_what(lt) or lt
     local when = date_label(field(latest,
       { 'launch', 'launchDate', 'releaseDate', 'date' }))
     if upd and when ~= '' then upd = upd .. ' · ' .. when end
@@ -1529,6 +1550,26 @@ F.clear_loading = function(scr)
   if UI.loading == scr then UI.loading = nil end
 end
 
+-- "Arc 2 Volume 1 Part 14" / "Part 1 Volume 1 Part 8" out of an
+-- event or part title, arc/part prefix KEPT (v0.4.7: Recent
+-- sub-lines dropped it, so restarted numbering read as the
+-- wrong volume). Tolerant of title shapes; nil when no volume
+-- or part marker is present.
+F.event_what = function(text)
+  local t = tostring(text or '')
+  if t == '' then return nil end
+  -- after the last ": " when that tail starts with the marker
+  local tail = t:match(': ([^:]*)$')
+  if tail and (tail:match('^[Aa]rc%s*%d') or tail:match('^[Pp]art%s*%d')
+      or tail:match('^[Vv]olume%s*%d')) then
+    return tail
+  end
+  return t:match('([Aa]rc%s*%d+.-[Vv]olume%s*%d+.*)$')
+    or t:match('([Pp]art%s*%d+%s+[Vv]olume%s*%d+.*)$')
+    or t:match('([Vv]olume%s*%d+.*)$')
+    or t:match('([Pp]art%s*%d+.*)$')
+end
+
 -- Parse an /events reply into bare release rows (newest first).
 -- Shared by Recent (one day) and the followed list's latest-update
 -- sub-lines; only the matching flow keeps what/part_id/legacy_id.
@@ -1543,16 +1584,28 @@ F.parse_events = function(data, for_matching)
         local r = series_row(sr, for_matching)
         if r then
           local part = type(ev.part) == 'table' and ev.part or nil
-          -- the event name carries "...: Volume 3 Part 5" (seen live)
+          -- the event name carries "...: Arc 2 Volume 1 Part 14"
+          -- (seen live; arc/part prefix kept, v0.4.7)
           local evname = tostring(field(ev, { 'name', 'title' }) or '')
-          local what = evname:match('([Vv]olume%s*%d+.*)$')
-            or evname:match('([Pp]art%s*%d+.*)$')
+          local what = F.event_what(evname)
+          if not what and type(ev.volume) == 'table' then
+            -- volume object on the event: its full label (arc
+            -- kept, series prefix stripped) + the part number
+            local vt = title_of(ev.volume)
+            if r.title ~= '' and vt:sub(1, #r.title) == r.title then
+              vt = vt:sub(#r.title + 1):gsub('^%s*[:%-]?%s*', '')
+            end
+            local pn = evname:match('[Pp]art%s*(%d+)')
+              or (part and title_of(part):match('[Pp]art%s*(%d+)'))
+            if vt ~= '' then
+              what = vt .. (pn and (' Part ' .. pn) or '')
+            end
+          end
           if not what and part then
             local pt = title_of(part)
-            what = pt:match('([Vv]olume%s*%d+.*)$') or pt
+            what = F.event_what(pt) or pt
           elseif not what and details:find('[Pp]art%s*%d+') then
-            what = details:match('([Vv]olume%s*%d+.*)$')
-              or details:match('([Pp]art%s*%d+.*)$')
+            what = F.event_what(details)
           end
           what = (what and what ~= '') and what or 'new part'
           r.sub = what
@@ -1912,138 +1965,212 @@ end
 
 ------------------------------------------------------------------ browse all series
 
--- Page through GET /series in chunks of 50, NOVEL only, bare rows
--- sorted by title (the API's own order is undocumented). The
--- catalog is freed when Browse is left (F.free_browse); returning
--- reloads it. Sort keys are transient, never retained per row.
-local function load_browse_more(on_done)
-  if browse_done then if on_done then on_done() end; return end
-  if UI.browse_loading then if on_done then on_done() end; return end
-  UI.browse_loading = true
-  local load_id = (UI.browse_load_id or 0) + 1
-  UI.browse_load_id = load_id
-  local gen = UI.gen
-  local added, chunks = 0, 0
-  local function superseded()
-    -- tab switch / series open cancelled the chunk request (and
-    -- freed the catalog): clear the flag so returning to Browse
-    -- reloads instead of wedging on browse_loading forever
-    if UI.browse_load_id == load_id then UI.browse_loading = nil end
+-- Browse holds ONE window of C.BROWSE_PAGES pages at a time
+-- (v0.4.7: holding the whole ~370-series catalog crashed paging
+-- deep). A window is fetched with POST /series {type=NOVEL,
+-- sort=AZ|NEWEST} in 50-series requests until it fills 10 pages
+-- (overflow trimmed; the next window refetches from the first
+-- trimmed item), then the previous window is freed. Reaching the
+-- last loaded page prefetches the next window into a buffer;
+-- paging past either end fetches that window (earlier windows
+-- are refetched from recorded descriptors, never retained).
+-- Rail jumps scan window by window, discarding as they go.
+-- Pagination shows the current page only; browse_page is the
+-- GLOBAL page, the window's first page is UI.browse_base_page.
+F.browse_local_count = function()
+  return page_count_items(browse_items, 'browse_list')
+end
+F.browse_local_page = function()
+  local local_page = browse_page - (UI.browse_base_page or 1) + 1
+  return math.max(1, math.min(F.browse_local_count(), local_page))
+end
+F.browse_last_loaded_page = function()
+  return (UI.browse_base_page or 1) + F.browse_local_count() - 1
+end
+
+-- Record a window descriptor {start_skip, base_page, pages} so
+-- paging back / fraction jumps can refetch it. Descriptors are
+-- tiny; the windows themselves are never kept.
+F.browse_record_window = function(win)
+  UI.browse_windows = UI.browse_windows or {}
+  for i, w in ipairs(UI.browse_windows) do
+    if w.start_skip == win.start_skip then
+      UI.browse_windows[i] = { start_skip = win.start_skip,
+        base_page = win.base_page, pages = win.pages }
+      return
+    end
+  end
+  UI.browse_windows[#UI.browse_windows + 1] = {
+    start_skip = win.start_skip, base_page = win.base_page,
+    pages = win.pages }
+  table.sort(UI.browse_windows,
+    function(a, b) return a.start_skip < b.start_skip end)
+  if win.done then
+    UI.browse_total_pages = win.base_page + win.pages - 1
+  end
+end
+
+-- Fetch one window starting at catalog offset start_skip whose
+-- first page is global page base_page. cb(win) with
+-- win={items, seen, start_skip, base_page, pages, next_skip,
+-- done}, or cb(nil, err). Installs nothing.
+local function browse_fetch_window(start_skip, base_page, cb, background)
+  local rows, positions, seen = {}, {}, {}
+  local raw = 0          -- raw catalog items consumed
+  local api_done = false
+  local sort = UI.browse_sort or 'AZ'
+  local function finish()
+    -- trim to C.BROWSE_PAGES pages; the next window starts at
+    -- the first trimmed item's catalog offset
+    local starts = F.page_starts(rows, 'browse_list')
+    -- next window starts right after the last kept item (the
+    -- fetch may have consumed a full 50-item request past it)
+    local pages = #starts
+    local next_skip = (positions[#rows] or (start_skip - 1)) + 1
+    local done = api_done
+    if #starts > C.BROWSE_PAGES then
+      local cut = starts[C.BROWSE_PAGES + 1]
+      next_skip = positions[cut] or (start_skip + raw)
+      for i = #rows, cut, -1 do
+        seen[rows[i].id] = nil
+        rows[i], positions[i] = nil, nil
+      end
+      pages, done = C.BROWSE_PAGES, false
+      if F.invalidate_layout then F.invalidate_layout() end
+    end
+    if #rows == 0 then pages = 1 end
+    cb({ items = rows, seen = seen, start_skip = start_skip,
+      base_page = base_page, pages = pages,
+      next_skip = next_skip, done = done })
   end
   local function chunk(tries)
+    local skip = start_skip + raw
     local function handle(data, err)
-        if UI.browse_load_id ~= load_id then return end  -- replaced
-        if not data then
-          if not browse_post_failed and #browse_items == 0 then
-            browse_post_failed = true
-            browse_skip = 0
-            chunk(tries)
-            return
-          end
-          UI.browse_loading = nil
-          UI.browse_wait = nil
-          UI.page_pending, UI.page_queue = nil, nil
-          if F.gen_current(gen) and screen == 'browse' then
-            status = 'Browse failed: ' .. tostring(err)
-            F.clear_loading('browse')
-            UI.rail_target = nil
-          end
-          F.gc()
-          if on_done then on_done() end
+      if not data then
+        if not browse_post_failed then
+          -- SeriesQuery POST rejected: fall back to plain GET
+          browse_post_failed = true
+          chunk(tries)
           return
         end
-        local list = as_list(data, { 'series', 'items', 'data' })
-        local rows = {}
-        for _, sr in ipairs(list) do
-          local r = series_row(sr)
-          if r and not browse_seen[r.id] then
-            browse_seen[r.id] = true
-            rows[#rows + 1] = r
-          end
+        cb(nil, err)
+        return
+      end
+      local list = as_list(data, { 'series', 'items', 'data' })
+      for j, sr in ipairs(list) do
+        local r = series_row(sr)
+        if r and not seen[r.id] then
+          seen[r.id] = true
+          rows[#rows + 1] = r
+          positions[#rows] = skip + j - 1
         end
-        for _, r in ipairs(rows) do
-          browse_items[#browse_items + 1] = r
-          added = added + 1
-        end
-        local decorated = {}
-        for i, r in ipairs(browse_items) do
-          decorated[i] = { r.title:lower(), r }
-        end
-        table.sort(decorated, function(a, b) return a[1] < b[1] end)
-        for i, d in ipairs(decorated) do browse_items[i] = d[2] end
-        decorated = nil
-        UI.browse_index, UI.browse_index_n = nil, nil
-        if F.invalidate_layout then F.invalidate_layout() end
-        chunks = chunks + 1
-        local pg = type(data.pagination) == 'table' and data.pagination or {}
-        browse_skip = browse_skip + (tonumber(pg.limit) or #list)
-        if pg.lastPage == true or #list == 0 then browse_done = true end
-        if not F.gen_current(gen) or screen ~= 'browse' then
-          -- switched away mid-catalog: stop the chain (the catalog
-          -- itself was freed by the navigation that left Browse)
-          UI.browse_loading = nil
-          if on_done then on_done() end
-          return
-        end
-        -- PROGRESSIVE: loaded-so-far series render immediately as
-        -- chunks arrive; never wait for the whole catalog. The
-        -- skeleton clears with the first chunk, a pending rail
-        -- jump lands as soon as its letter has loaded (chunks
-        -- arrive A-Z, so its start index is already stable), and
-        -- layout/page caches were invalidated above so page
-        -- totals and starts track the growing catalog.
-        local jumped = false
-        if UI.browse_wait
-            and browse_page < page_count_items(browse_items,
-              'browse_list') then
-          browse_page = browse_page + 1
-          UI.browse_wait = nil
-          jumped = true
-        end
-        if UI.browse_letter then
-          local l = UI.browse_letter
-          if F.browse_jump(l) then
-            UI.browse_letter, UI.rail_target = nil, nil
-            jumped = true
-          end
-        end
-        if #browse_items > 0 and not UI.browse_letter then
-          F.clear_loading('browse')
-        end
-        if not browse_done and (UI.browse_all or added < 14) and tries > 1 then
-          -- throttled redraws: first chunk (replaces the
-          -- skeleton), a landed rail jump, then every third
-          -- chunk -- a full e-ink redraw per 50-series chunk
-          -- made the catalog load crawl
-          if chunks == 1 or jumped or chunks % 3 == 0 then
-            F.gc()
-            refresh()
-          end
-          chunk(tries - 1)
-        else
-          UI.browse_loading = nil
-          UI.browse_wait = nil
-          F.clear_loading('browse')
-          if UI.browse_letter then
-            local l = UI.browse_letter; UI.browse_letter = nil
-            F.browse_jump(l)
-            UI.rail_target = nil
-          end
-          F.gc()  -- raw chunk replies are done with
-          refresh()
-          if on_done then on_done() end
-        end
+      end
+      local pg = type(data.pagination) == 'table'
+        and data.pagination or {}
+      if pg.lastPage == true or #list == 0 then api_done = true end
+      -- the API pages by limit: a short non-final page still
+      -- advances a full limit (positions above stay exact)
+      raw = raw + ((not api_done and tonumber(pg.limit))
+        or #list)
+      if F.invalidate_layout then F.invalidate_layout() end
+      if not api_done and tries > 1
+          and page_count_items(rows, 'browse_list')
+            < C.BROWSE_PAGES then
+        chunk(tries - 1)
+      else
+        finish()
+      end
+    end
+    local superseded = function()
+      if UI.browse_loading then UI.browse_loading = nil end
+      UI.browse_prefetching = nil
     end
     if browse_post_failed then
-      api_get('/series?limit=50&skip=' .. browse_skip, 'Loading series...',
-        handle, { on_supersede = superseded })
+      api_get('/series?limit=50&skip=' .. skip, 'Loading series...',
+        handle, { on_supersede = superseded,
+          background = background })
     else
-      api_post('/series?limit=50&skip=' .. browse_skip,
-        { type = 'NOVEL', sort = 'AZ' }, 'Loading series...', handle,
-        { on_supersede = superseded })
+      api_post('/series?limit=50&skip=' .. skip,
+        { type = 'NOVEL', sort = sort }, 'Loading series...', handle,
+        { on_supersede = superseded, background = background })
     end
   end
   chunk(40)
+end
+
+-- Install a fetched window as the loaded one, landing on local
+-- page `local_page` ('last' for its final page). The replaced
+-- window is freed (only its descriptor survives).
+F.browse_install = function(win, local_page)
+  browse_items, browse_seen = win.items, win.seen
+  browse_skip, browse_done = win.next_skip, win.done
+  UI.browse_start_skip, UI.browse_base_page =
+    win.start_skip, win.base_page
+  UI.browse_next_window, UI.browse_prefetching = nil, nil
+  UI.browse_index, UI.browse_index_n = nil, nil
+  F.browse_record_window(win)
+  local lp = local_page == 'last' and win.pages
+    or math.max(1, math.min(win.pages, local_page or 1))
+  browse_page = win.base_page + lp - 1
+  if F.invalidate_layout then F.invalidate_layout() end
+  F.gc()
+end
+
+-- Prefetch the next window once the user reaches the last
+-- loaded page, so paging past the end is instant. The buffer
+-- is one window of bare rows; it is dropped on any jump, sort
+-- change, or leaving Browse.
+F.browse_maybe_prefetch = function()
+  if screen ~= 'browse' or browse_done or UI.browse_loading
+      or UI.browse_prefetching or UI.browse_next_window
+      or #browse_items == 0 then
+    return
+  end
+  if F.browse_local_page() < F.browse_local_count() then return end
+  UI.browse_prefetching = true
+  local from_skip, sort = browse_skip, UI.browse_sort
+  browse_fetch_window(browse_skip, F.browse_last_loaded_page() + 1,
+    function(win)
+      UI.browse_prefetching = nil
+      if win and screen == 'browse' and browse_skip == from_skip
+          and UI.browse_sort == sort then
+        UI.browse_next_window = win
+        F.browse_record_window(win)
+      end
+    end, true)  -- background: yields to any navigation
+end
+
+-- Fetch + install a window, landing per `land` (local page
+-- number, 'last', or a letter to land on). cb(ok) after.
+local function browse_go_window(start_skip, base_page, land, cb)
+  UI.browse_loading = true
+  local gen = UI.gen
+  browse_fetch_window(start_skip, base_page, function(win, err)
+    UI.browse_loading = nil
+    UI.browse_wait = nil
+    if not F.gen_current(gen) or screen ~= 'browse' then
+      if cb then cb(false) end
+      return
+    end
+    if not win then
+      status = 'Browse failed: ' .. tostring(err)
+      F.clear_loading('browse')
+      UI.rail_target, UI.rail_target_frac = nil, nil
+      UI.browse_letter, UI.browse_fraction = nil, nil
+      refresh()
+      if cb then cb(false) end
+      return
+    end
+    local lp = land
+    if type(land) == 'string' and #land == 1 then
+      lp = F.browse_letter_page(win.items, land) or win.pages
+    end
+    F.browse_install(win, lp)
+    F.clear_loading('browse')
+    refresh()
+    F.browse_maybe_prefetch()
+    if cb then cb(true) end
+  end)
 end
 
 local function open_browse()
@@ -2053,24 +2180,26 @@ local function open_browse()
   if #browse_items == 0 then F.set_loading('browse') end
   ensure_follows(function()
     if not F.gen_current(gen) then return end  -- switched away
-    -- skeleton stays until the first chunk lands (progressive:
-    -- rows then render chunk by chunk, totals marked with +)
-    if #browse_items > 0 or browse_done then
+    if #browse_items > 0 then
       F.clear_loading('browse')
-    end
-    if not UI.browse_letter then UI.rail_target = nil end
-    if not browse_done then
-      -- load the WHOLE catalog in background chunks so page totals
-      -- are real and the A-Z rail can jump anywhere
-      if #browse_items == 0 then browse_page = 1 end
-      UI.browse_all = true
-      load_browse_more(function() F.clear_loading('browse') end)
-    elseif UI.browse_letter then
-      local l = UI.browse_letter; UI.browse_letter = nil
-      F.browse_jump(l)
-      UI.rail_target = nil
+      F.browse_maybe_prefetch()
+      refresh()
+    elseif not UI.browse_loading then
+      browse_go_window(0, 1, 1)
     end
   end)
+end
+
+-- Sort toggle: A-Z / Newest, persisted. Switching frees the
+-- window and reloads from the start in the new order.
+F.set_browse_sort = function(sort)
+  if sort ~= 'AZ' and sort ~= 'NEWEST' then return end
+  if UI.browse_sort == sort and #browse_items > 0 then return end
+  UI.browse_sort = sort
+  save_config()
+  F.cancel_pending()
+  F.free_browse()
+  open_browse()
 end
 
 F.browse_initial = function(title)
@@ -2078,8 +2207,7 @@ F.browse_initial = function(title)
   return c and c:upper() or '#'
 end
 
--- first item index per initial letter, rebuilt only when the
--- catalog size changes (chunks append; nothing else mutates order)
+-- first item index per initial letter in the LOADED window
 F.browse_letter_index = function()
   if UI.browse_index and UI.browse_index_n == #browse_items
     and UI.browse_index_items == browse_items then
@@ -2095,46 +2223,238 @@ F.browse_letter_index = function()
   return idx
 end
 
-F.browse_jump = function(letter)
-  local idx = F.browse_letter_index()
+-- local page holding the first item at/after `letter` in items,
+-- or nil when the letter starts past these items
+F.browse_letter_page = function(items, letter)
   local target = nil
-  for c = letter:byte(), string.byte('Z') do
-    target = idx[string.char(c)]
-    if target then break end
-  end
-  if target then
-    local starts = F.page_starts(browse_items, 'browse_list')
-    for p = #starts, 1, -1 do
-      if starts[p] <= target then browse_page = p; break end
+  for i, r in ipairs(items) do
+    if F.browse_initial(r.title) >= letter then
+      target = i
+      break
     end
-    return true
   end
-  if not browse_done then
-    UI.browse_letter = letter  -- jump when the catalog lands
-    return false
+  if not target then return nil end
+  local starts = F.page_starts(items, 'browse_list')
+  for p = #starts, 1, -1 do
+    if starts[p] <= target then return p end
   end
-  -- past the end of a complete catalog: land on the last page
-  browse_page = page_count_items(browse_items, 'browse_list')
-  return true
+  return 1
+end
+
+-- Scan windows (discarding each) until `accept(win)` is true or
+-- the catalog ends; the accepted/final window stays installed.
+-- Starts at (start_skip, base_page); land is per browse_go_window.
+local function browse_scan(start_skip, base_page, accept, land, cb)
+  UI.browse_loading = true
+  local gen = UI.gen
+  browse_fetch_window(start_skip, base_page, function(win, err)
+    UI.browse_loading = nil
+    if not F.gen_current(gen) or screen ~= 'browse' then
+      UI.browse_letter, UI.browse_fraction = nil, nil
+      if cb then cb(false) end
+      return
+    end
+    if not win then
+      status = 'Browse failed: ' .. tostring(err)
+      F.clear_loading('browse')
+      UI.rail_target, UI.rail_target_frac = nil, nil
+      UI.browse_letter, UI.browse_fraction = nil, nil
+      refresh()
+      if cb then cb(false) end
+      return
+    end
+    F.browse_record_window(win)
+    if accept(win) or win.done then
+      local lp = land
+      if type(land) == 'string' and #land == 1 then
+        lp = F.browse_letter_page(win.items, land) or win.pages
+      elseif land == 'scan_end' then
+        lp = win.pages
+      end
+      F.browse_install(win, lp)
+      F.clear_loading('browse')
+      refresh()
+      F.browse_maybe_prefetch()
+      if cb then cb(true) end
+    else
+      -- discard this window and scan the next
+      browse_scan(win.next_skip, win.base_page + win.pages,
+        accept, land, cb)
+    end
+  end)
+end
+
+-- A-Z rail jump. Lands in the loaded window when the letter is
+-- there; otherwise scans forward (or from the start, when the
+-- letter is before the window) window by window. Returns true
+-- when landed by return time, false while scanning.
+F.browse_jump = function(letter)
+  if #browse_items > 0 then
+    local first = F.browse_initial(browse_items[1].title)
+    local lp = F.browse_letter_page(browse_items, letter)
+    if lp and first <= letter then
+      browse_page = (UI.browse_base_page or 1) + lp - 1
+      F.browse_maybe_prefetch()
+      return true
+    end
+    if not lp and browse_done and first <= letter then
+      browse_page = F.browse_last_loaded_page()
+      return true
+    end
+  end
+  UI.browse_letter = letter
+  F.set_loading('browse')
+  local start_skip, base_page = 0, 1
+  if #browse_items > 0
+      and F.browse_initial(browse_items[1].title) <= letter
+      and not browse_done then
+    start_skip = browse_skip
+    base_page = F.browse_last_loaded_page() + 1
+  end
+  local landed = false
+  browse_scan(start_skip, base_page, function(win)
+    return F.browse_letter_page(win.items, letter) ~= nil
+  end, letter, function(ok)
+    UI.browse_letter = nil
+    landed = ok
+  end)
+  return landed
+end
+
+-- Newest rail fraction jump: 0 = start (+), 1 = end (-), dots
+-- at quarter/half/three-quarter. Total pages are learned by
+-- scanning to the end once (descriptors recorded); after that
+-- the target window is fetched directly.
+F.browse_fraction = function(frac)
+  frac = math.max(0, math.min(1, frac or 0))
+  if frac == 0 then
+    if (UI.browse_start_skip or 0) == 0 and #browse_items > 0 then
+      browse_page = 1
+      return true
+    end
+    UI.browse_fraction = frac
+    F.set_loading('browse')
+    local landed = false
+    browse_go_window(0, 1, 1, function(ok)
+      UI.browse_fraction = nil
+      landed = ok
+    end)
+    return landed
+  end
+  local function go_target()
+    local total = UI.browse_total_pages or 1
+    local target_page = math.floor((total - 1) * frac) + 1
+    if frac == 1 then target_page = total end
+    -- descriptor holding the target page (nearest at/below)
+    local desc = nil
+    for _, w in ipairs(UI.browse_windows or {}) do
+      if w.base_page <= target_page then desc = w end
+    end
+    if not desc then desc = { start_skip = 0, base_page = 1,
+      pages = C.BROWSE_PAGES } end
+    local lp = math.max(1, target_page - desc.base_page + 1)
+    if desc.start_skip == (UI.browse_start_skip or 0)
+        and #browse_items > 0 then
+      browse_page = desc.base_page
+        + math.min(lp, F.browse_local_count()) - 1
+      F.browse_maybe_prefetch()
+      return true
+    end
+    UI.browse_fraction = frac
+    F.set_loading('browse')
+    local landed = false
+    browse_go_window(desc.start_skip, desc.base_page, lp,
+      function(ok)
+        UI.browse_fraction = nil
+        landed = ok
+      end)
+    return landed
+  end
+  if UI.browse_total_pages then return go_target() end
+  -- learn the catalog size: scan to the end, recording window
+  -- descriptors, then jump to the fraction
+  UI.browse_fraction = frac
+  F.set_loading('browse')
+  local start_skip, base_page = 0, 1
+  if #browse_items > 0 and not browse_done then
+    start_skip = browse_skip
+    base_page = F.browse_last_loaded_page() + 1
+  end
+  local landed = false
+  browse_scan(start_skip, base_page, function() return false end,
+    'scan_end', function(ok)
+      if ok then landed = go_target() end
+      UI.browse_fraction = nil
+    end)
+  return landed
 end
 
 local function browse_next()
-  if browse_page < page_count_items(browse_items, 'browse_list') then
+  if F.browse_local_page() < F.browse_local_count() then
     browse_page = browse_page + 1
+    F.browse_maybe_prefetch()  -- reaching last page fetches next
   elseif not browse_done then
-    -- page not loaded yet: the loading popup comes back until
-    -- the chunk that holds it arrives (then the turn lands)
-    UI.browse_wait = true
-    UI.browse_all = true
-    refresh()
-    load_browse_more(function()
-      UI.browse_wait = nil
-      if browse_page < page_count_items(browse_items, 'browse_list') then
-        browse_page = browse_page + 1
+    if UI.browse_next_window then
+      F.browse_install(UI.browse_next_window, 1)
+      F.browse_maybe_prefetch()
+    elseif UI.browse_prefetching or UI.browse_loading then
+      UI.browse_wait = true  -- popup until the window lands
+      refresh()
+      local function check()
+        if screen ~= 'browse' then UI.browse_wait = nil; return end
+        if UI.browse_next_window then
+          UI.browse_wait = nil
+          F.browse_install(UI.browse_next_window, 1)
+          refresh()
+          F.browse_maybe_prefetch()
+        elseif UI.browse_prefetching or UI.browse_loading then
+          if ctx.after then
+            pcall(function() ctx:after(250, check) end)
+          end
+        else
+          UI.browse_wait = nil
+          browse_next()
+        end
       end
-    end)
+      check()
+    else
+      UI.browse_wait = true
+      refresh()
+      browse_go_window(browse_skip,
+        F.browse_last_loaded_page() + 1, 1)
+    end
   end
 end
+
+local function browse_prev()
+  if F.browse_local_page() > 1 then
+    browse_page = browse_page - 1
+  elseif (UI.browse_base_page or 1) > 1 then
+    -- paging back past the window: refetch the earlier window
+    -- (descriptor if recorded, else estimate one window back)
+    local desc = nil
+    for _, w in ipairs(UI.browse_windows or {}) do
+      if w.base_page < (UI.browse_base_page or 1) then desc = w end
+    end
+    local start_skip = desc and desc.start_skip
+      or math.max(0, (UI.browse_start_skip or 0) - #browse_items)
+    local base_page = desc and desc.base_page
+      or math.max(1, (UI.browse_base_page or 1) - C.BROWSE_PAGES)
+    UI.browse_wait = true
+    F.set_loading('browse')
+    refresh()
+    browse_go_window(start_skip, base_page, 'last')
+  end
+end
+
+-- compat: fetch + install the next window (rail-tap fallback)
+local function load_browse_more(on_done)
+  if browse_done then if on_done then on_done() end; return end
+  if UI.browse_loading then if on_done then on_done() end; return end
+  browse_go_window(browse_skip, F.browse_last_loaded_page() + 1, 1,
+    function() if on_done then on_done() end end)
+end
+
 
 ------------------------------------------------------------------ series: volumes and parts
 
@@ -3254,6 +3574,9 @@ F.reset_flags = function()
   UI.loading, UI.dl_progress, UI.dl_pending = nil, nil, nil
   UI.browse_loading, UI.page_pending, UI.page_queue = nil, nil, nil
   UI.rail_target, UI.flash, UI.follow_pending = nil, nil, nil
+  UI.rail_target_frac, UI.browse_letter = nil, nil
+  UI.browse_fraction, UI.browse_prefetching = nil, nil
+  UI.browse_next_window = nil
   UI.volume_refreshing, UI.browse_wait = nil, nil
   F.clear_layout_caches()
   F.gc()
@@ -3974,9 +4297,10 @@ local function current_header()
       term ~= '' and (term .. ' · ' .. #search_items .. ' series')
         or (#search_items .. ' series')
   elseif screen == 'browse' then
-    -- "+" total while the catalog is still loading in chunks
+    -- sort state in the header; the strip below toggles it.
+    -- No series total: only one window is ever loaded.
     return 'Browse series',
-      (#browse_items .. (browse_done and '' or '+') .. ' series')
+      UI.browse_sort == 'NEWEST' and 'Sort: Newest' or 'Sort: A-Z'
   elseif screen == 'series' then
     return series_title, ''  -- follow state is the star button, not a subtitle
   elseif screen == 'volume' and current_vol then
@@ -4120,8 +4444,8 @@ F.popup_layout = function()
   local is_busy = type(busy) == 'string' and busy ~= ''
   if is_busy and screen == 'browse' and busy == 'Loading series...'
       and #browse_items > 0 and not UI.browse_letter
-      and not UI.browse_wait
-      and page_count_items(browse_items, 'browse_list') >= 3 then
+      and not UI.browse_wait and not UI.browse_fraction
+      and F.browse_local_count() >= 3 then
     return nil  -- first pages in: background load stays quiet
   end
   local pad, close_w = C.POPUP_PAD, is_busy and 0 or 52
@@ -4256,6 +4580,9 @@ local function list_top()
   if screen == 'home' and home_mode == 'recent' then
     return recent_strip_y() + C.DAY_STRIP_H
   end
+  if screen == 'browse' then
+    return header_bottom() + C.BROWSE_STRIP_H
+  end
   local rule = desc_rule_y()
   if rule then return rule end
   return header_bottom()
@@ -4271,7 +4598,7 @@ local function draw_desc_block(gg)
     for i = 1, C.DESC_LINES do
       gg:rect(SIDE, y + 4,
         math.floor((W - 2 * SIDE) * (widths[i] or 0.8)), 12,
-        { line_width = 2 })
+        { line_width = 1, color = C.SKELETON_COLOR })
       y = y + line_height('small') + 2
     end
   else
@@ -4431,16 +4758,16 @@ local function settings_layout()
   y = y + lh + 20
   local folder_buttons = {}
   for _, name in ipairs(C.FOLDERS) do
-    -- tighter visual spacing; the 48px row is still a fat target
+    -- tighter still (v0.4.7); 42px rows keep a usable target
     folder_buttons[#folder_buttons + 1] = {
       name = name, selected = name == folder,
-      x = SIDE, y = y, w = width, h = 48,
-      cx = SIDE + 18, cy = y + 24, r = 12,
+      x = SIDE, y = y, w = width, h = 42,
+      cx = SIDE + 18, cy = y + 21, r = 12,
       label_x = SIDE + 48,
     }
-    y = y + 48 + 4
+    y = y + 44
   end
-  y = y - 4
+  y = y - 2
   local logout = token and {
       x = math.floor((W - 220) / 2), y = y + 32, w = 220, h = 64 }
     or nil
@@ -4723,9 +5050,11 @@ local function draw_rows(gg, items, page, kind)
       or (W - SIDE)
     while y + 72 <= list_bottom() do
       gg:rect(SIDE, y + C.ROW_PAD,
-        math.floor((W - 2 * SIDE) * 0.72), 16, { line_width = 2 })
+        math.floor((W - 2 * SIDE) * 0.72), 16,
+        { line_width = 1, color = C.SKELETON_COLOR })
       gg:rect(SIDE, y + C.ROW_PAD + 26,
-        math.floor((W - 2 * SIDE) * 0.45), 12, { line_width = 2 })
+        math.floor((W - 2 * SIDE) * 0.45), 12,
+        { line_width = 1, color = C.SKELETON_COLOR })
       gg:line(SIDE, y + 72, div_end, y + 72,
         { line_width = C.RULE_LW })
       y = y + 72
@@ -4772,42 +5101,73 @@ local function draw_rows(gg, items, page, kind)
   end
 end
 
--- Rail: base letters every three (A D G J M P S V Y) plus Z,
--- ONE dot between labeled letters (not one per skipped letter),
--- and the letters adjacent to the current one expand into view
--- (at D, C and E show instead of dots). `current` is the tapped
--- target while its jump loads, else the section at the top of
--- the page, else A (Browse starts there, so A is bold on load).
--- The current letter is always labeled and bold. Every letter
--- keeps its slot for tap mapping (rail_letter_at). Tap only:
--- rail drag was removed in v0.4.4 (it broke the app).
-F.rail_geometry = function()
+-- Rail: A-Z mode shows base letters every three (A D G J M P S
+-- V Y) plus Z, ONE dot between labeled letters, adjacent
+-- letters expanded, current bold (A on load). Newest mode shows
+-- + at the top, - at the bottom, dots between (quarter / half
+-- / three-quarter catalog jumps). Tap only (drag removed
+-- v0.4.4); every slot keeps its tap mapping.
+F.rail_geometry = function(n)
   local top, bottom = list_top(), list_bottom()
   local pad = C.RAIL_PAD
-  local slot = math.max(8, (bottom - top - 2 * pad) / 26)
+  local slot = math.max(8, (bottom - top - 2 * pad) / (n or 26))
   return top + pad, slot
 end
 F.rail_letter_at = function(y)
-  local top, slot = F.rail_geometry()
+  local top, slot = F.rail_geometry(26)
   local i = math.max(1, math.min(26,
     math.floor((y - top) / slot) + 1))
   return string.char(string.byte('A') + i - 1)
+end
+F.rail_fraction_at = function(y)
+  local top, slot = F.rail_geometry(5)
+  local i = math.max(1, math.min(5,
+    math.floor((y - top) / slot) + 1))
+  return (i - 1) / 4
 end
 F.rail_current = function()
   if UI.rail_target then return UI.rail_target end
   if #browse_items > 0 then
     local starts = F.page_starts(browse_items, 'browse_list')
-    local first = browse_items[starts[math.min(browse_page, #starts)] or 1]
+    local first = browse_items[starts[F.browse_local_page()] or 1]
     local cur = first and F.browse_initial(first.title) or nil
     if cur then return cur end
   end
   return 'A'
 end
+F.rail_current_frac = function()
+  if UI.rail_target_frac ~= nil then return UI.rail_target_frac end
+  if UI.browse_total_pages and UI.browse_total_pages > 1 then
+    local f = (browse_page - 1) / (UI.browse_total_pages - 1)
+    return math.floor(f * 4 + 0.5) / 4
+  end
+  if browse_page <= 1 then return 0 end
+  if browse_done
+      and browse_page >= F.browse_last_loaded_page() then
+    return 1
+  end
+  return nil
+end
 F.rail_entries = function()
-  local top, slot = F.rail_geometry()
+  local entries = {}
+  if UI.browse_sort == 'NEWEST' then
+    local top, slot = F.rail_geometry(5)
+    local cur = F.rail_current_frac()
+    local labels = { '+', '.', '.', '.', '-' }
+    for i = 1, 5 do
+      local frac = (i - 1) / 4
+      entries[i] = {
+        frac = frac, label = labels[i],
+        cx = W - SIDE - 18,
+        cy = top + math.floor(slot * (i - 0.5)),
+        slot_h = slot, current = cur == frac,
+      }
+    end
+    return entries
+  end
+  local top, slot = F.rail_geometry(26)
   local cur = F.rail_current()
   local cur_i = string.byte(cur) - string.byte('A') + 1
-  local entries = {}
   for i = 1, 26 do
     local letter = string.char(string.byte('A') + i - 1)
     local labeled = (i - 1) % 3 == 0 or letter == 'Z'
@@ -4824,9 +5184,10 @@ F.rail_entries = function()
   return entries
 end
 -- One dot per gap between consecutive labeled letters, centered
--- in the gap (a single skipped letter: dot on its slot).
+-- in the gap (A-Z mode; Newest dots are entries themselves).
 F.rail_dots = function(entries)
   entries = entries or F.rail_entries()
+  if UI.browse_sort == 'NEWEST' then return {} end
   local dots, prev = {}, nil
   for i, e in ipairs(entries) do
     if e.label then
@@ -4849,7 +5210,9 @@ F.draw_browse_rail = function(gg)
     gg:circle(d.cx, d.cy, 3, { fill = true })
   end
   for _, e in ipairs(entries) do
-    if e.label then
+    if e.label == '.' then
+      gg:circle(e.cx, e.cy, e.current and 5 or 3, { fill = true })
+    elseif e.label then
       if e.current then
         -- bold: larger font, double-struck (no bold face on device)
         local tw = measure('medium', e.label)
@@ -4865,6 +5228,41 @@ F.draw_browse_rail = function(gg)
       end
     end
   end
+end
+
+-- Browse sort strip under the header: two fat options, the
+-- selected one dotted + double-struck. One layout for draw+tap.
+F.browse_strip_layout = function()
+  local y = header_bottom()
+  local opts = {
+    { sort = 'AZ', label = 'A-Z' },
+    { sort = 'NEWEST', label = 'Newest' },
+  }
+  local w = math.floor((W - 2 * SIDE) / 2)
+  for i, o in ipairs(opts) do
+    o.x = SIDE + (i - 1) * w
+    o.y, o.w, o.h = y, w, C.BROWSE_STRIP_H
+    o.selected = (UI.browse_sort or 'AZ') == o.sort
+  end
+  return { y = y, h = C.BROWSE_STRIP_H, options = opts }
+end
+F.draw_browse_strip = function(gg)
+  local L = F.browse_strip_layout()
+  for _, o in ipairs(L.options) do
+    local tw = measure('medium', o.label)
+    local cx = o.x + math.floor(o.w / 2)
+    local ty = o.y + math.floor(
+      (o.h - line_height('medium')) / 2) - 4
+    gg:text(cx - math.floor(tw / 2), ty, o.label,
+      { font = font('medium') })
+    if o.selected then
+      gg:text(cx - math.floor(tw / 2) + 1, ty, o.label,
+        { font = font('medium') })
+      gg:circle(cx, o.y + o.h - 9, 4, { fill = true })
+    end
+  end
+  gg:line(SIDE, L.y + L.h, W - SIDE, L.y + L.h,
+    { line_width = C.RULE_LW })
 end
 
 local buttons = {}  -- rebuilt each draw: {label, fn, icon, active}
@@ -5005,7 +5403,7 @@ page_info = function()
   elseif screen == 'search' then
     return search_page, page_count_items(search_items, 'series_list')
   elseif screen == 'browse' then
-    return browse_page, page_count_items(browse_items, 'browse_list')
+    return browse_page, F.browse_last_loaded_page()
   elseif screen == 'series' then
     return series_page, page_count_items(series_rows, 'series_rows')
   elseif screen == 'volume' and current_vol then
@@ -5029,9 +5427,13 @@ end
 F.page_layout = function()
   local page, count = page_info()
   if not page or not count then return nil end
-  if count <= 1 and not F.is_sub() then return nil end
-  local label = page .. '/' .. count
-    .. ((screen == 'browse' and not browse_done) and '+' or '')
+  if count <= 1 and not F.is_sub() and screen ~= 'browse' then
+    return nil
+  end
+  -- Browse: current page only, no total (one window is loaded;
+  -- the rail is the position cue). Elsewhere n/m as before.
+  local label = screen == 'browse' and tostring(page)
+    or (page .. '/' .. count)
   local label_w = measure('medium', label)
   local center_x = W / 2
   local label_x = math.floor(center_x - label_w / 2)
@@ -5182,7 +5584,9 @@ function on_draw(c, gg)
     elseif screen == 'search' then
       draw_rows(gg, search_items, search_page, 'series_list')
     elseif screen == 'browse' then
-      draw_rows(gg, browse_items, browse_page, 'browse_list')
+      F.draw_browse_strip(gg)
+      draw_rows(gg, browse_items, F.browse_local_page(),
+        'browse_list')
       F.draw_browse_rail(gg)  -- stays up during rail-jump skeleton
     elseif screen == 'series' then
       draw_desc_block(gg)
@@ -5195,7 +5599,7 @@ function on_draw(c, gg)
       if UI.loading == 'preview' then
         for _ = 1, 8 do
           gg:rect(SIDE, y, math.floor((W - 2 * SIDE) * 0.85), 14,
-            { line_width = 2 })
+            { line_width = 1, color = C.SKELETON_COLOR })
           y = y + 40
         end
       elseif preview_page == 1 and #UI.preview_desc > 0 then
@@ -5410,9 +5814,9 @@ F.page_tap = function(x)
   else F.page_jump(1) end
 end
 
--- Rail tap: skeleton + bold target letter immediately, then the
--- jump lands a beat later (or when the catalog chunk arrives), so
--- a tap never looks ignored while Browse thinks. A jump failure
+-- Rail tap: skeleton + bold target immediately, then the jump
+-- lands a beat later (or after scanning windows), so a tap
+-- never looks ignored while Browse thinks. A jump failure
 -- clears the loading/target flags: navigation always works.
 F.rail_tap = function(letter)
   UI.rail_target = letter
@@ -5428,20 +5832,77 @@ F.rail_tap = function(letter)
     if not ok then
       F.clear_loading('browse')
       UI.rail_target = nil
+      UI.browse_letter = nil
       F.clear_layout_caches()
       status = 'Browse jump failed: ' .. short(jumped, 60)
       F.gc()
-    elseif jumped then
+    elseif jumped or not UI.browse_loading then
       F.clear_loading('browse')
       UI.rail_target = nil
-      F.gc()
-    else
-      -- catalog still loading: keep the skeleton, ensure the
-      -- background load is running; completion lands the jump
-      UI.browse_all = true
-      if not UI.browse_loading and not browse_done then
-        load_browse_more(function() F.clear_loading('browse') end)
+    end
+    -- else: scanning windows; completion clears the skeleton
+    -- via browse_scan, and the target stays bold meanwhile.
+    -- Clear the bold target once the scan lands:
+    if UI.browse_loading and ctx.after then
+      local function watch()
+        if screen == 'browse' and UI.rail_target == letter
+            and not UI.browse_loading and not UI.browse_letter then
+          UI.rail_target = nil
+          F.clear_loading('browse')
+          refresh()
+        elseif screen == 'browse'
+            and UI.rail_target == letter then
+          pcall(function() ctx:after(300, watch) end)
+        end
       end
+      pcall(function() ctx:after(300, watch) end)
+    end
+    refresh()
+  end
+  if ctx.after then
+    local ok = pcall(function() ctx:after(60, apply) end)
+    if not ok then apply() end
+  else
+    apply()
+  end
+end
+
+F.rail_tap_fraction = function(frac)
+  UI.rail_target_frac = frac
+  F.set_loading('browse')
+  refresh()
+  local function apply()
+    if screen ~= 'browse' then
+      UI.rail_target_frac = nil
+      if UI.loading == 'browse' then UI.loading = nil end
+      return
+    end
+    local ok, jumped = pcall(F.browse_fraction, frac)
+    if not ok then
+      F.clear_loading('browse')
+      UI.rail_target_frac = nil
+      UI.browse_fraction = nil
+      F.clear_layout_caches()
+      status = 'Browse jump failed: ' .. short(jumped, 60)
+      F.gc()
+    elseif jumped or not UI.browse_loading then
+      F.clear_loading('browse')
+      UI.rail_target_frac = nil
+    elseif ctx.after then
+      local function watch()
+        if screen == 'browse'
+            and UI.rail_target_frac == frac
+            and not UI.browse_loading
+            and UI.browse_fraction == nil then
+          UI.rail_target_frac = nil
+          F.clear_loading('browse')
+          refresh()
+        elseif screen == 'browse'
+            and UI.rail_target_frac == frac then
+          pcall(function() ctx:after(300, watch) end)
+        end
+      end
+      pcall(function() ctx:after(300, watch) end)
     end
     refresh()
   end
@@ -5600,11 +6061,26 @@ local function tap(x, y)
   elseif screen == 'search' then
     local r = row_at(search_items, search_page, y, 'series_list')
     if r then open_series(r.id, r.title, 'search', r.following, r.slug) end
+  elseif screen == 'browse'
+      and y >= header_bottom() and y < list_top() then
+    -- sort strip: A-Z / Newest
+    for _, o in ipairs(F.browse_strip_layout().options) do
+      if x >= o.x and x < o.x + o.w then
+        status = nil
+        F.set_browse_sort(o.sort)
+        return
+      end
+    end
   elseif screen == 'browse' and x >= W - 52
       and y >= list_top() and y < list_bottom() then
-    F.rail_tap(F.rail_letter_at(y))  -- dots jump to skipped letters
+    if UI.browse_sort == 'NEWEST' then
+      F.rail_tap_fraction(F.rail_fraction_at(y))
+    else
+      F.rail_tap(F.rail_letter_at(y))  -- dots jump skipped letters
+    end
   elseif screen == 'browse' then
-    local r = row_at(browse_items, browse_page, y, 'browse_list')
+    local r = row_at(browse_items, F.browse_local_page(), y,
+      'browse_list')
     if r then open_series(r.id, r.title, 'browse', r.following, r.slug) end
   elseif screen == 'series' then
     local r = row_at(series_rows, series_page, y, 'series_rows')
@@ -5630,8 +6106,7 @@ F.page_step_apply = function(delta)
     search_page = math.max(1, math.min(
       page_count_items(search_items, 'series_list'), search_page + delta))
   elseif screen == 'browse' then
-    if delta > 0 then browse_next()
-    else browse_page = math.max(1, browse_page - 1) end
+    if delta > 0 then browse_next() else browse_prev() end
   elseif screen == 'desc' then
     desc_page = math.max(1, math.min(#desc_pages, desc_page + delta))
   elseif screen == 'series' then
@@ -5692,7 +6167,14 @@ F.page_jump = function(dir)
   F.page_feedback(dir, function()
     if screen == 'home' then home_page = target
     elseif screen == 'search' then search_page = target
-    elseif screen == 'browse' then browse_page = target
+    elseif screen == 'browse' then
+      if dir < 0 and (UI.browse_base_page or 1) > 1 then
+        F.set_loading('browse')
+        browse_go_window(0, 1, 1)
+      else
+        browse_page = target
+        F.browse_maybe_prefetch()
+      end
     elseif screen == 'desc' then desc_page = target
     elseif screen == 'series' then
       series_page = target

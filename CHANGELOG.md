@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.4.7
+- Browse crash fix: one 10-page window at a time, next prefetched on last page, earlier windows refetched paging back
+- Browse pagination shows current page only
+- Browse sort toggle A-Z / Newest; Newest rail is + / dots / -
+- Recent sub-lines include arc/part ("Arc 2 Volume 1 Part 14")
+- Settings radio rows tighter still
+- Skeleton lines faint grey
+
 ## v0.4.6
 - Popup padding roomier
 - Description space reserved with skeleton lines (rows never shift)

@@ -6,7 +6,7 @@ Unofficial J-Novel Club prepub client for the Xteink X4 Pro / X4 Classic running
 
 - **Followed** — your followed series, with latest-update lines
 - **Recent** — all prepub releases, one day at a time
-- **Browse** — full novel catalog A–Z with a letter jump rail
+- **Browse** — full novel catalog, A–Z letter rail or Newest sort
 - **Search** — find series by title
 - Follow/unfollow series (star flips instantly)
 - Series → volumes (arc titles, part + availability counts) → parts
