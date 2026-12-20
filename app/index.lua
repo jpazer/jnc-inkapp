@@ -84,6 +84,21 @@
 -- Error/status text stays ~15s. Completion text is spaced lines
 -- with a padded Go to series button; Settings facts wrap within
 -- the margins with more spacing and a maker blurb.
+-- v0.4.5: notification/error popup centered on screen; preview
+-- sub-header is series line 1 / volume line 2, each truncated to
+-- one line; Browse loading popup hides once the first pages are
+-- in and returns only for a not-yet-loaded jump; Settings radio
+-- rows tighter; busy collisions fixed (background counting
+-- yields to navigation, a foreground request refused as busy
+-- retries instead of erroring); availability counts the visible
+-- page first and caches counts in a file for a few hours (the
+-- volume page always fresh-checks, purchases change counts);
+-- Recent swipe/side buttons roll to the prev/next day at the
+-- first/last page; swipe up/down pages like left/right; the
+-- progress ring shows only for a volume download and steps per
+-- file; completion body carries the full series name (header
+-- is just "EPUB saved"). Documents folder confirmed writable
+-- on-device.
 -- v0.4.4: volume availability counts are fetched per volume
 -- (counts only, part rows stripped) when the series reply carries
 -- volumes without parts -- the on-device "8 parts" with no
@@ -138,7 +153,10 @@ local BTN_Y = H - BTN_H - 8   -- nav bar is the bottom-most element
 -- C/UI/F group constants, v0.3.7 state and helpers: the main chunk is
 -- near Lua's 200-local limit, so new names live in these tables.
 local C = {
-  VERSION = '0.4.4',  -- single source; manifest.json must match
+  VERSION = '0.4.5',  -- single source; manifest.json must match
+  AVAIL_TTL = 4 * 3600,  -- availability count cache lifetime (sec)
+  BUSY_RETRIES = 24,  -- foreground request refused as busy: retry
+  BUSY_RETRY_MS = 250,
   FOLDERS = { 'Downloads', 'Documents', 'Public' },  -- Books: unwritable
   PAGE_H = 42,        -- page-indicator strip, ABOVE the nav bar (fat-thumb)
   ROW_PAD = 14,       -- equal padding above title / below sub-line
@@ -254,6 +272,7 @@ F.free_browse = function()
   browse_page, browse_skip, browse_done = 1, 0, false
   browse_post_failed = false
   UI.browse_all, UI.browse_loading, UI.browse_letter = nil, nil, nil
+  UI.browse_wait = nil
   UI.browse_index, UI.browse_index_n, UI.browse_index_items = nil, nil, nil
   UI.rail_target = nil
   F.clear_layout_caches()
@@ -527,16 +546,34 @@ local function body_snippet(body)
   return short(s, 90)
 end
 
--- opts: {url, method, body, auth(bool), on_supersede(fn)};
--- on_done(resp_table) or on_done(nil, err_text, status).
--- A new request SUPERSEDES any in-flight one: the old firmware job
--- is cancelled (ctx.net:request returns a job with cancel) and its
--- late reply, if one still arrives, is ignored by job identity.
--- on_supersede lets the old caller clean up its loading flags so
--- the work can resume cleanly when the user comes back. The one
--- exception is an EPUB download: taps are blocked while it runs
--- (see tap), so nothing ever supersedes its requests.
+-- opts: {url, method, body, auth(bool), on_supersede(fn),
+-- background(bool)}; on_done(resp_table) or
+-- on_done(nil, err_text, status).
+-- A new FOREGROUND request SUPERSEDES any in-flight one: the old
+-- firmware job is cancelled (ctx.net:request returns a job with
+-- cancel) and its late reply, if one still arrives, is ignored
+-- by job identity. on_supersede lets the old caller clean up its
+-- loading flags so the work can resume cleanly when the user
+-- comes back. The one exception is an EPUB download: taps are
+-- blocked while it runs (see tap), so nothing ever supersedes
+-- its requests.
+-- BACKGROUND requests (availability counting, description
+-- prefetches) yield instead: they never start while a
+-- foreground request is pending (their on_supersede runs so
+-- they can resume later), and any foreground request supersedes
+-- them -- counting must never collide with navigation.
+-- Cancelling is asynchronous in the firmware: a request issued
+-- right after a cancel can be refused outright as "busy"
+-- (on-device: "Parts failed: could not ask: busy" after opening
+-- a volume while counts were running). That refusal is retried
+-- after a short delay instead of surfacing as an error; the
+-- busy/loading popup stays up meanwhile. No user-facing error
+-- ever says "busy".
 local function request(opts, label, on_done)
+  if opts.background and pending and not pending.background then
+    if opts.on_supersede then pcall(opts.on_supersede) end
+    return
+  end
   if pending then
     local old = pending
     pending, busy = nil, nil
@@ -556,57 +593,91 @@ local function request(opts, label, on_done)
     ropts.body = opts.body
   end
   busy = label
-  local job = { on_supersede = opts.on_supersede }
+  local job = { on_supersede = opts.on_supersede,
+    background = opts.background or nil, tries = 0 }
   pending = job
   refresh()
-  local ok, handle, herr = pcall(function()
-    return ctx.net:request(ropts, function(c, resp)
-      if pending ~= job then return end
-      pending, busy = nil, nil
-      local okh, e = pcall(function()
-        if type(resp) ~= 'table' then on_done(nil, 'no answer from network'); return end
-        local code = tonumber(resp.status) or tonumber(resp.code)
-        local body = type(resp.body) == 'string' and resp.body or ''
-        if resp.error and body == '' then on_done(nil, tostring(resp.error), code); return end
-        if code and code >= 400 then
-          local msg
-          if (code == 401 or code == 403) and opts.auth then
-            msg = 'HTTP ' .. code .. ': login expired or rejected. Log in again (Settings).'
-          elseif code == 503 and body:lower():find('cloudflare', 1, true) then
-            msg = 'HTTP 503: Cloudflare blocked the request. Try again on home Wi-Fi.'
-          else
-            msg = 'HTTP ' .. code .. ': ' .. body_snippet(body)
-          end
-          on_done(nil, msg, code)
-          return
-        end
-        on_done({ status = code, body = body, bytes = tonumber(resp.bytes),
-          rerr = resp.error or resp.err })
-      end)
-      if not okh then
-        -- a handler that dies (e.g. out of memory parsing) must
-        -- not leave loading/download flags stuck: reset them all
-        -- so navigation always works again
-        if F.reset_flags then F.reset_flags() end
-        status = 'Error: ' .. short(e, 60)
-        F.gc()
-      end
-      refresh()
-    end)
-  end)
-  if ok and handle then job.handle = handle end
-  if not ok or (not handle and herr) then
-    -- firmware refused the request outright (bad url etc.): the
-    -- callback will never fire, so fail now instead of hanging
+  local attempt
+  local function fail(msg)
     if pending == job then pending, busy = nil, nil end
-    local okd, e = pcall(on_done, nil,
-      'could not ask: ' .. short(ok and herr or handle, 60))
+    local okd, e = pcall(on_done, nil, msg)
     if not okd then
       if F.reset_flags then F.reset_flags() end
       status = 'Error: ' .. short(e, 60)
     end
     refresh()
   end
+  local function retry_or_fail(msg)
+    -- refused as busy: the cancelled predecessor is still
+    -- winding down in the firmware. Wait a beat and ask again;
+    -- superseded meanwhile (pending ~= job) means just stop.
+    job.tries = job.tries + 1
+    if job.tries <= C.BUSY_RETRIES and ctx.after then
+      local ok = pcall(function()
+        ctx:after(C.BUSY_RETRY_MS, function()
+          if pending == job then attempt() end
+        end)
+      end)
+      if ok then return end
+    end
+    fail(msg)
+  end
+  attempt = function()
+    local ok, handle, herr = pcall(function()
+      return ctx.net:request(ropts, function(c, resp)
+        if pending ~= job then return end
+        if type(resp) == 'table' and resp.error
+            and tostring(resp.error):lower():find('busy', 1, true)
+            and (type(resp.body) ~= 'string' or resp.body == '') then
+          retry_or_fail('network was occupied; tap again')
+          return
+        end
+        pending, busy = nil, nil
+        local okh, e = pcall(function()
+          if type(resp) ~= 'table' then on_done(nil, 'no answer from network'); return end
+          local code = tonumber(resp.status) or tonumber(resp.code)
+          local body = type(resp.body) == 'string' and resp.body or ''
+          if resp.error and body == '' then on_done(nil, tostring(resp.error), code); return end
+          if code and code >= 400 then
+            local msg
+            if (code == 401 or code == 403) and opts.auth then
+              msg = 'HTTP ' .. code .. ': login expired or rejected. Log in again (Settings).'
+            elseif code == 503 and body:lower():find('cloudflare', 1, true) then
+              msg = 'HTTP 503: Cloudflare blocked the request. Try again on home Wi-Fi.'
+            else
+              msg = 'HTTP ' .. code .. ': ' .. body_snippet(body)
+            end
+            on_done(nil, msg, code)
+            return
+          end
+          on_done({ status = code, body = body, bytes = tonumber(resp.bytes),
+            rerr = resp.error or resp.err })
+        end)
+        if not okh then
+          -- a handler that dies (e.g. out of memory parsing) must
+          -- not leave loading/download flags stuck: reset them all
+          -- so navigation always works again
+          if F.reset_flags then F.reset_flags() end
+          status = 'Error: ' .. short(e, 60)
+          F.gc()
+        end
+        refresh()
+      end)
+    end)
+    if ok and handle then job.handle = handle; return end
+    if not ok or (not handle and herr) then
+      -- firmware refused the request outright: the callback will
+      -- never fire. "busy" (a just-cancelled job still winding
+      -- down) retries; anything else fails now, not hangs.
+      local why = tostring(ok and herr or handle)
+      if why:lower():find('busy', 1, true) then
+        retry_or_fail('network was occupied; tap again')
+      else
+        fail('could not ask: ' .. short(why, 60))
+      end
+    end
+  end
+  attempt()
 end
 
 -- Abandon any in-flight request without starting a new one (tab
@@ -683,6 +754,7 @@ end
 local function api_get(path, label, on_done, opts)
   local sep = path:find('?', 1, true) and '&' or '?'
   request({ url = API .. path .. sep .. 'format=json', auth = true,
+    background = opts and opts.background,
     on_supersede = opts and opts.on_supersede }, label,
     function(resp, err, code)
     if not resp then on_done(nil, err, code); return end
@@ -705,6 +777,7 @@ local function api_post(path, body_table, label, on_done, opts)
   local sep = path:find('?', 1, true) and '&' or '?'
   request({ url = API .. path .. sep .. 'format=json', method = 'POST',
       body = body, auth = true,
+      background = opts and opts.background,
       on_supersede = opts and opts.on_supersede },
     label, function(resp, err, code)
       if not resp then on_done(nil, err, code); return end
@@ -1449,7 +1522,12 @@ local function load_recent(offset, auto)
         return
       end
       F.clear_loading('home')
-      home_items, home_page = rows, 1
+      home_items = rows
+      -- rolling back a day lands on its last page, like paging
+      -- back through one continuous list
+      home_page = UI.recent_land_last
+        and page_count_items(rows, 'series_list') or 1
+      UI.recent_land_last = nil
       if #rows == 0 then
         status = 'No prepub releases on ' .. label .. '.'
       elseif data.salvaged then
@@ -1586,6 +1664,7 @@ local function load_browse_more(on_done)
             return
           end
           UI.browse_loading = nil
+          UI.browse_wait = nil
           UI.page_pending, UI.page_queue = nil, nil
           if F.gen_current(gen) and screen == 'browse' then
             status = 'Browse failed: ' .. tostring(err)
@@ -1637,6 +1716,13 @@ local function load_browse_more(on_done)
         -- layout/page caches were invalidated above so page
         -- totals and starts track the growing catalog.
         local jumped = false
+        if UI.browse_wait
+            and browse_page < page_count_items(browse_items,
+              'browse_list') then
+          browse_page = browse_page + 1
+          UI.browse_wait = nil
+          jumped = true
+        end
         if UI.browse_letter then
           local l = UI.browse_letter
           if F.browse_jump(l) then
@@ -1659,6 +1745,7 @@ local function load_browse_more(on_done)
           chunk(tries - 1)
         else
           UI.browse_loading = nil
+          UI.browse_wait = nil
           F.clear_loading('browse')
           if UI.browse_letter then
             local l = UI.browse_letter; UI.browse_letter = nil
@@ -1758,8 +1845,13 @@ local function browse_next()
   if browse_page < page_count_items(browse_items, 'browse_list') then
     browse_page = browse_page + 1
   elseif not browse_done then
+    -- page not loaded yet: the loading popup comes back until
+    -- the chunk that holds it arrives (then the turn lands)
+    UI.browse_wait = true
     UI.browse_all = true
+    refresh()
     load_browse_more(function()
+      UI.browse_wait = nil
       if browse_page < page_count_items(browse_items, 'browse_list') then
         browse_page = browse_page + 1
       end
@@ -2009,35 +2101,131 @@ F.fetch_series_desc = function(gen, sid, on_done)
     F.gc()
     refresh()
     if on_done then on_done() end
-  end, { on_supersede = function()
+  end, { background = true, on_supersede = function()
     -- superseded (e.g. a volume tap): still run the continuation
     -- check; it no-ops unless the series screen is current again
     if on_done then on_done() end
   end })
 end
 
+-- Availability count cache, in app storage (SD), NOT memory:
+-- one line per volume, volume_id \t avail \t expired \t counted
+-- \t total \t epoch. Counts change when a part releases/expires
+-- -- or when the user BUYS a part on the J-Novel site, which
+-- makes it permanently readable -- so entries live only a few
+-- hours (C.AVAIL_TTL) and the volume page always fresh-checks
+-- its parts (F.open_volume). Only the open series' counts are
+-- kept in memory (UI.avail_cache, numbers only); the file is
+-- pruned to fresh entries and capped on every write.
+F.avail_cache_read = function()
+  local map, now = {}, now_sec()
+  local raw = store_read('avail-cache.txt')
+  if not raw then return map end
+  for line in raw:gmatch('[^\n]+') do
+    local vid, avail, expired, counted, total, epoch = line:match(
+      '^([^\t]+)\t(%d+)\t(%d+)\t(%d+)\t(%d+)\t(%d+)$')
+    if vid and now - tonumber(epoch) <= C.AVAIL_TTL then
+      map[vid] = { avail = tonumber(avail),
+        expired = tonumber(expired), counted = tonumber(counted),
+        total = tonumber(total), epoch = tonumber(epoch) }
+    end
+  end
+  return map
+end
+
+F.avail_cache_flush = function()
+  local map = F.avail_cache_read()
+  for vid, e in pairs(UI.avail_cache or {}) do map[vid] = e end
+  local entries = {}
+  for vid, e in pairs(map) do
+    entries[#entries + 1] = { vid = vid, e = e }
+  end
+  table.sort(entries, function(a, b)
+    return (a.e.epoch or 0) > (b.e.epoch or 0) end)
+  local lines = {}
+  for i = 1, math.min(#entries, 600) do
+    local e = entries[i].e
+    lines[#lines + 1] = entries[i].vid .. '\t' .. e.avail .. '\t'
+      .. e.expired .. '\t' .. e.counted .. '\t' .. e.total
+      .. '\t' .. e.epoch
+  end
+  store_write('avail-cache.txt', table.concat(lines, '\n') .. '\n')
+end
+
+-- Remember one row's counts (in memory + file). flush=false
+-- batches: the caller flushes once.
+F.avail_cache_store = function(row, flush)
+  if not row or not row.volume_id or row.avail_count == nil
+      or not row.counted_parts or row.counted_parts == 0 then
+    return
+  end
+  UI.avail_cache = UI.avail_cache or {}
+  UI.avail_cache[tostring(row.volume_id)] = {
+    avail = row.avail_count, expired = row.expired_count or 0,
+    counted = row.counted_parts,
+    total = row.total_parts or row.counted_parts,
+    epoch = now_sec() }
+  if flush ~= false then F.avail_cache_flush() end
+end
+
+-- Apply fresh cached counts to a series' volume rows; rows that
+-- arrived WITH counts (aggregate parts) refresh the cache.
+-- UI.avail_cache ends holding only this series' counts.
+F.avail_cache_apply = function(rows)
+  local map = F.avail_cache_read()
+  UI.avail_cache = {}
+  local changed = false
+  for _, r in ipairs(rows or {}) do
+    if r.kind == 'vol' and r.volume_id then
+      local vid = tostring(r.volume_id)
+      if r.avail_count ~= nil and (r.counted_parts or 0) > 0 then
+        F.avail_cache_store(r, false)
+        changed = true
+      elseif map[vid] then
+        local e = map[vid]
+        UI.avail_cache[vid] = e
+        r.avail_count, r.expired_count = e.avail, e.expired
+        r.counted_parts = e.counted
+        r.total_parts = math.max(r.total_parts or 0, e.total)
+        r.sub = volume_sub(r)
+      end
+    end
+  end
+  if changed then F.avail_cache_flush() end
+end
+
 -- Availability counts for volume rows whose series reply carried
--- no parts: fetch each such volume's parts silently, in row
--- order, count readable/expired, and STRIP the part rows --
--- only avail_count/expired_count/counted_parts (numbers) are
--- kept on the lightweight row. One request at a time; stops
--- when the series screen is left (a later return resumes it),
--- and stops on the first failure rather than hammering every
--- volume with a broken endpoint. No busy label, no error popup:
--- a failed count just leaves the bare "N parts".
+-- no parts: fetch each such volume's parts silently, count
+-- readable/expired, and STRIP the part rows -- only
+-- avail_count/expired_count/counted_parts (numbers) are kept on
+-- the lightweight row, plus the file cache above. VISIBLE PAGE
+-- FIRST: only the volumes on the page being looked at are
+-- counted; paging fetches the next page's (page_step/page_jump
+-- resume this), so a 35-volume series no longer counts all 35
+-- before the first screen is complete. Background request: any
+-- navigation supersedes it and it resumes on return. No busy
+-- label, no error popup: a failed count leaves the bare
+-- "N parts" and stops the chain rather than hammering.
 F.count_availability = function(gen, sid)
   if screen ~= 'series' or series_id_current ~= sid
     or not F.gen_current(gen) then return end
   if UI.avail_counting == sid then return end
+  if pending and not pending.background then return end
   local target = nil
-  for _, r in ipairs(series_rows) do
+  local visible = F.page_rows
+    and F.page_rows(series_rows, series_page, 'series_rows') or {}
+  for _, pr in ipairs(visible) do
+    local r = pr.item
     if r.kind == 'vol' and r.volume_id and r.avail_count == nil
       and not r.count_tried and (r.total_parts or 0) > 0
       and #(r.parts_rows or {}) == 0 then
       target = r; break
     end
   end
-  if not target then return end
+  if not target then
+    if UI.avail_done_n then UI.avail_done_n = nil; refresh() end
+    return
+  end
   UI.avail_counting = sid
   target.count_tried = true
   api_get('/volumes/' .. url_encode(target.volume_id)
@@ -2049,6 +2237,9 @@ F.count_availability = function(gen, sid)
       return
     end
     if not data then
+      if tostring(err):find('occupied', 1, true) then
+        target.count_tried = nil  -- transient: retry on return
+      end
       F.gc()
       return  -- endpoint failed: leave bare counts, stop the chain
     end
@@ -2059,6 +2250,7 @@ F.count_availability = function(gen, sid)
       target.counted_parts = counted
       target.total_parts = math.max(target.total_parts or 0, counted)
       target.sub = volume_sub(target)
+      F.avail_cache_store(target)
       if F.invalidate_layout then F.invalidate_layout() end
       UI.avail_done_n = (UI.avail_done_n or 0) + 1
       -- progressive but throttled redraws (e-ink): first count,
@@ -2068,18 +2260,8 @@ F.count_availability = function(gen, sid)
       end
     end
     F.gc()  -- raw parts reply is done with; rows were stripped
-    local more = false
-    for _, r in ipairs(series_rows) do
-      if r.kind == 'vol' and r.avail_count == nil
-        and not r.count_tried then more = true; break end
-    end
-    if more then
-      F.count_availability(gen, sid)
-    else
-      UI.avail_done_n = nil
-      refresh()
-    end
-  end, { on_supersede = function()
+    F.count_availability(gen, sid)  -- next visible volume, if any
+  end, { background = true, on_supersede = function()
     if UI.avail_counting == sid then UI.avail_counting = nil end
     target.count_tried = nil  -- interrupted: retry on return
   end })
@@ -2107,7 +2289,7 @@ F.fetch_volume_desc = function(row, gen, on_done)
       F.gc()
       if on_done then on_done() end
       refresh()
-    end, { on_supersede = function()
+    end, { background = true, on_supersede = function()
       -- superseded (e.g. download prefetch): still run the
       -- continuation so no in-progress flag is left stuck
       if on_done then on_done() end
@@ -2138,6 +2320,7 @@ local function open_series(series_id, title, back, following, slug)
         local rows = build_series_rows(data, series_id)
         if #rows > 0 then
           series_rows = rows
+          F.avail_cache_apply(series_rows)
           F.clear_loading('series')
           F.gc()  -- aggregate raw reply is done with
           F.fetch_series_desc(gen, series_id, function()
@@ -2153,6 +2336,7 @@ local function open_series(series_id, title, back, following, slug)
           F.clear_loading('series')
           if data2 then
             series_rows = build_series_rows(data2, series_id)
+            F.avail_cache_apply(series_rows)
             if #series_rows == 0 then
               status = 'No volumes in the reply.'
             else
@@ -2171,22 +2355,38 @@ end
 -- Fetch a volume's parts into its own parts_rows, REPLACING whatever
 -- was there (deduped by part id). Never touches series_rows: the series
 -- list is volumes only and must come back from Back exactly as it was.
+-- Runs on EVERY volume open (fresh check): buying a part on the
+-- J-Novel site makes it readable, so cached/aggregate counts can
+-- under-report. A failed refresh keeps the rows already shown.
 local function load_volume_parts(row, on_done)
   if not row.volume_id then
     F.clear_loading('volume')
+    UI.volume_refreshing = nil
     status = 'No volume id.'
+    if on_done then on_done(false) end
     return
   end
   local gen = UI.gen
+  local finished = false
+  local function finish(ok)
+    if finished then return end
+    finished = true
+    if current_vol == row then UI.volume_refreshing = nil end
+    if on_done then on_done(ok) end
+  end
   api_get('/volumes/' .. url_encode(row.volume_id) .. '/parts?limit=100', 'Loading parts...',
     function(data, err)
       local current = F.gen_current(gen) and screen == 'volume'
         and current_vol == row
       if current then F.clear_loading('volume') end
       if not data then
-        if current then status = 'Parts failed: ' .. tostring(err) end
+        -- refresh failed but rows are already on screen: keep
+        -- them quietly; only an empty volume gets the error
+        if current and #(row.parts_rows or {}) == 0 then
+          status = 'Parts failed: ' .. tostring(err)
+        end
         F.gc()
-        if on_done then on_done(false) end
+        finish(false)
         return
       end
       local fresh, seen = {}, {}
@@ -2198,6 +2398,10 @@ local function load_volume_parts(row, on_done)
           r.vol_row = row
           fresh[#fresh + 1] = r
         end
+      end
+      if #fresh == 0 and #(row.parts_rows or {}) > 0 then
+        finish(false)  -- empty reply: keep what is shown
+        return
       end
       row.parts_rows = fresh
       row.loaded = true
@@ -2211,15 +2415,16 @@ local function load_volume_parts(row, on_done)
         end
         row.avail_count, row.expired_count = avail, expired
         row.counted_parts = #fresh
+        row.total_parts = math.max(row.total_parts or 0, #fresh)
+        F.avail_cache_store(row)  -- fresh counts refresh the cache
       end
-      if #fresh > 0 then row.total_parts = math.max(row.total_parts or 0, #fresh) end
       row.sub = volume_sub(row)
       if current and #fresh == 0 then
         status = 'No parts in the reply for that volume.'
       end
       F.gc()
-      if on_done then on_done(true) end
-    end)
+      finish(true)
+    end, { on_supersede = function() finish(false) end })
 end
 
 -- Free the one volume's descriptions (its own + its parts').
@@ -2232,8 +2437,14 @@ F.strip_volume_desc = function(row)
   UI.desc_cache_text, UI.desc_cache_lines = nil, nil
 end
 
--- Open a volume immediately; skeleton rows while parts load, and
--- the volume description is fetched on this page only.
+-- Open a volume immediately and ALWAYS fresh-check its parts
+-- (purchases on the site change availability). Rows already
+-- known stay on screen while the refresh runs (skeleton only
+-- when there is nothing to show); taps on parts wait for the
+-- refresh so a just-bought part is never acted on stale.
+-- Background counting yields: the generation bump + cancel
+-- supersede it, and the parts request retries past the
+-- firmware's busy window instead of erroring.
 F.open_volume = function(row)
   UI.title_expanded, UI.title_expanded_key = nil, nil
   for _, r in ipairs(series_rows) do
@@ -2241,18 +2452,15 @@ F.open_volume = function(row)
   end
   current_vol, volume_page, screen = row, 1, 'volume'
   status = nil
-  if not row.loaded then
-    local gen = F.bump_gen()
-    F.cancel_pending()
-    F.set_loading('volume')
-    load_volume_parts(row, function(ok)
-      if ok and screen == 'volume' and current_vol == row then
-        F.fetch_volume_desc(row, gen)
-      end
-    end)
-  else
-    F.fetch_volume_desc(row, UI.gen)
-  end
+  local gen = F.bump_gen()
+  F.cancel_pending()
+  UI.volume_refreshing = true
+  if #(row.parts_rows or {}) == 0 then F.set_loading('volume') end
+  load_volume_parts(row, function(ok)
+    if screen == 'volume' and current_vol == row then
+      F.fetch_volume_desc(row, gen)
+    end
+  end)
 end
 
 -- Follow/unfollow: PUT /me/follow/{id} to follow, DELETE to unfollow
@@ -2640,6 +2848,7 @@ F.reset_flags = function()
   UI.loading, UI.dl_progress, UI.dl_pending = nil, nil, nil
   UI.browse_loading, UI.page_pending, UI.page_queue = nil, nil, nil
   UI.rail_target, UI.flash, UI.follow_pending = nil, nil, nil
+  UI.volume_refreshing, UI.browse_wait = nil, nil
   F.clear_layout_caches()
   F.gc()
 end
@@ -2681,7 +2890,11 @@ local function epub_finish(job)
     if p.part_id then part_ids[#part_ids + 1] = p.part_id end
   end
   F.record_download(job.volume_id, job.series_id, part_ids)
-  done_msg = (job.vol_label or 'EPUB')
+  -- full series name in the body (wraps, readable); the header
+  -- is just "EPUB saved" -- no truncated series name up there
+  done_msg = ((job.series_title and job.series_title ~= '')
+      and (job.series_title .. '\n') or '')
+    .. (job.vol_label or 'EPUB')
     .. ' saved to ' .. job.folder_name
     .. (#segs > 0 and ('\n' .. table.concat(segs, ' · ')) or '')
     .. '\nExit the app to open it from your Bookshelf.'
@@ -2733,6 +2946,26 @@ end
 
 local epub_next_part  -- forward declaration
 
+-- Download progress ring: shown ONLY for a volume download
+-- (header icon, no trigger part) -- downloading from a part row
+-- shows no ring on the volume page, just the busy popup. The
+-- ring steps per FILE (cover, each part text, each
+-- illustration), not per part, so a volume with one available
+-- part still progresses in increments. files_total grows as
+-- illustrations are discovered in each part.
+F.dl_progress_update = function(job)
+  UI.dl_progress = {
+    vol_id = job.volume_id, part_id = job.trigger_part,
+    ring = job.trigger_part == nil or nil,
+    frac = math.min(1, (job.files_done or 0)
+      / math.max(1, job.files_total or 1)) }
+end
+F.dl_file_done = function(job)
+  job.files_done = (job.files_done or 0) + 1
+  F.dl_progress_update(job)
+  refresh()
+end
+
 local function epub_part_images(job, row, html, urls, i, img_map)
   if i > #urls then
     local file = 'part_' .. row.num .. '.xhtml'
@@ -2748,9 +2981,6 @@ local function epub_part_images(job, row, html, urls, i, img_map)
     job.spine[#job.spine + 1] = 'part' .. row.num
     job.parts_done[#job.parts_done + 1] =
       { file = file, title = row.title, part_id = row.part_id }
-    UI.dl_progress = { vol_id = job.volume_id,
-      part_id = job.trigger_part,
-      frac = math.min(1, #job.parts_done / math.max(1, #job.parts)) }
     F.gc()  -- part XHTML/images are done with
     refresh()
     epub_next_part(job)
@@ -2776,14 +3006,14 @@ local function epub_part_images(job, row, html, urls, i, img_map)
     else
       job.img_failures = job.img_failures + 1
     end
+    F.dl_file_done(job)
     epub_part_images(job, row, html, urls, i + 1, img_map)
   end)
 end
 
 epub_next_part = function(job)
   job.idx = job.idx + 1
-  UI.dl_progress = { vol_id = job.volume_id, part_id = job.trigger_part,
-    frac = math.min(1, (job.idx - 1) / math.max(1, #job.parts)) }
+  F.dl_progress_update(job)
   local row = job.parts[job.idx]
   if not row then epub_finish(job); return end
   busy = 'EPUB: downloading part ' .. job.idx .. ' of ' .. #job.parts
@@ -2811,7 +3041,14 @@ epub_next_part = function(job)
         return
       end
       pcall(function() ctx.budget:extend() end)
-      epub_part_images(job, row, resp.body, image_urls(resp.body), 1, {})
+      local urls = image_urls(resp.body)
+      local fresh_imgs = 0
+      for _, u in ipairs(urls) do
+        if not job.img_map[u] then fresh_imgs = fresh_imgs + 1 end
+      end
+      job.files_total = (job.files_total or 0) + fresh_imgs
+      F.dl_file_done(job)  -- the part text itself is one file
+      epub_part_images(job, row, resp.body, urls, 1, {})
     end)
 end
 
@@ -2876,10 +3113,11 @@ local function begin_epub(vol_row, trigger_part, back_screen,
       .. '-' .. tostring(vol_row.volume_id or 'volume')
       .. '-' .. tostring(now_sec()),
     parts_seg = parts_seg, has_cover = false, cover_tried = false,
+    series_title = series_title,
+    files_done = 0, files_total = #available,
   }
   epub_job = job
-  UI.dl_progress = { vol_id = job.volume_id, part_id = trigger_part,
-    frac = 0 }
+  F.dl_progress_update(job)
   job.manifest[#job.manifest + 1] =
     { id = 'nav', href = 'nav.xhtml', media = 'application/xhtml+xml',
       properties = 'nav' }
@@ -2895,6 +3133,8 @@ local function begin_epub(vol_row, trigger_part, back_screen,
   refresh()
   local cover_url = cover_url_of(vol_row)
   if not cover_url then epub_next_part(job); return end
+  job.files_total = job.files_total + 1
+  F.dl_progress_update(job)
   job.cover_tried = true
   busy = 'EPUB: cover...'
   refresh()
@@ -2916,6 +3156,7 @@ local function begin_epub(vol_row, trigger_part, back_screen,
           media = 'application/xhtml+xml' }
       job.spine[#job.spine + 1] = 'cover'
     end
+    F.dl_file_done(job)
     epub_next_part(job)
   end)
 end
@@ -2944,7 +3185,8 @@ start_epub = function(vol_row, trigger_part, back_screen)
   for _, r in ipairs(rows) do r.desc, r.desc_tried = nil, nil end
   UI.dl_pending = true
   UI.dl_progress = { vol_id = vol_row.volume_id,
-    part_id = trigger_part, frac = 0 }
+    part_id = trigger_part, ring = trigger_part == nil or nil,
+    frac = 0 }
   busy = 'EPUB: starting...'
   refresh()
   F.fetch_volume_desc(vol_row, UI.gen, function()
@@ -3256,7 +3498,15 @@ F.header_layout = function(title, sub, reserve, left, opts)
   end
   local sub_lines = {}
   if sub and sub ~= '' then
-    if opts.wrap_sub then
+    if tostring(sub):find('\n', 1, true) then
+      -- explicit lines (preview: series / volume): each one
+      -- truncated to fit its own line, never wrapped together
+      for seg in (tostring(sub) .. '\n'):gmatch('(.-)\n') do
+        if seg ~= '' then
+          sub_lines[#sub_lines + 1] = fit(seg, 'small', width)
+        end
+      end
+    elseif opts.wrap_sub then
       wrap_into(sub_lines, tostring(sub), 'small', width)
       if #sub_lines > 2 then
         sub_lines[2] = fit(sub_lines[2] .. ' '
@@ -3332,8 +3582,8 @@ local function current_header()
       avail .. ' of ' .. total .. (total == 1 and ' part' or ' parts')
       .. ' readable'
   elseif screen == 'preview' and menu_part then
-    -- series + volume right under "Part N preview" (the page
-    -- count itself is in the bottom pagination)
+    -- series on line 1, volume on line 2 under "Part N preview"
+    -- (each truncated to fit; page count is in the pagination)
     local bits = {}
     if series_title ~= '' then bits[#bits + 1] = series_title end
     if menu_vol then
@@ -3343,12 +3593,12 @@ local function current_header()
       end
     end
     return part_short_label(menu_part) .. ' preview',
-      table.concat(bits, ' · ')
+      table.concat(bits, '\n')
   elseif screen == 'desc' then
     return desc_title,
       #desc_pages > 1 and ('page ' .. desc_page .. ' of ' .. #desc_pages) or ''
   elseif screen == 'done' then
-    return 'EPUB saved', series_title
+    return 'EPUB saved', ''
   elseif screen == 'settings' then
     return 'Settings',
       username and ('logged in as ' .. username) or 'not logged in'
@@ -3418,7 +3668,7 @@ local function draw_recent_strip(gg)
     { line_width = C.RULE_LW })
 end
 
--- ALL bottom status text is a popup overlay: bordered box,
+-- ALL status text is a centered popup overlay: bordered box,
 -- blank background, drawn over the content (which fills the
 -- freed bottom space). Errors/notices (status) keep the x to
 -- close and auto-dismiss after 20s; busy/loading text is the
@@ -3450,17 +3700,24 @@ end
 -- to the popup, so content always fills to the pagination.
 
 -- Popup geometry, shared by drawing and the x tap target.
--- Anchored just above the pagination strip (main tabs) or the
--- bottom row (sub-screens/done/settings/login). Busy/loading
+-- CENTERED on the screen, overlaying the content. Busy/loading
 -- takes the box while work runs (no x; it hides when done);
 -- otherwise status (error/notice) shows with its x.
+-- Browse exception: once the first pages of the catalog are in,
+-- the "Loading series..." popup hides while the rest loads in
+-- the background; it comes back only when the user jumps to a
+-- letter/page that has not loaded yet (UI.browse_letter /
+-- UI.browse_wait), and hides again when that lands.
 F.popup_layout = function()
   local text = (busy and busy ~= '') and busy or status
   if not text or text == '' then return nil end
   local is_busy = type(busy) == 'string' and busy ~= ''
-  local main = screen == 'home' or screen == 'search'
-    or screen == 'browse'
-  local anchor = main and PAGE_Y or BTN_Y
+  if is_busy and screen == 'browse' and busy == 'Loading series...'
+      and #browse_items > 0 and not UI.browse_letter
+      and not UI.browse_wait
+      and page_count_items(browse_items, 'browse_list') >= 3 then
+    return nil  -- first pages in: background load stays quiet
+  end
   local pad, close_w = 16, is_busy and 0 or 52
   local w = W - 2 * SIDE
   local lines = {}
@@ -3468,12 +3725,13 @@ F.popup_layout = function()
   while #lines > 5 do table.remove(lines) end
   local lh = line_height('small') + 2
   local h = pad * 2 + #lines * lh - 2
+  local y = math.floor((H - h) / 2)
   return {
-    x = SIDE, y = anchor - 12 - h, w = w, h = h, pad = pad,
+    x = SIDE, y = y, w = w, h = h, pad = pad,
     lines = lines, lh = lh, busy = is_busy or nil,
     text = text,
     close = not is_busy and {
-      x = SIDE + w - close_w, y = anchor - 12 - h,
+      x = SIDE + w - close_w, y = y,
       w = close_w, h = 56 } or nil,
   }
 end
@@ -3737,15 +3995,16 @@ local function settings_layout()
   y = y + lh + 20
   local folder_buttons = {}
   for _, name in ipairs(C.FOLDERS) do
+    -- tighter visual spacing; the 48px row is still a fat target
     folder_buttons[#folder_buttons + 1] = {
       name = name, selected = name == folder,
-      x = SIDE, y = y, w = width, h = 56,
-      cx = SIDE + 18, cy = y + 28, r = 12,
+      x = SIDE, y = y, w = width, h = 48,
+      cx = SIDE + 18, cy = y + 24, r = 12,
       label_x = SIDE + 48,
     }
-    y = y + 56 + 10
+    y = y + 48 + 4
   end
-  y = y - 10
+  y = y - 4
   local logout = token and {
       x = math.floor((W - 220) / 2), y = y + 32, w = 220, h = 64 }
     or nil
@@ -4059,13 +4318,9 @@ local function draw_rows(gg, items, page, kind)
         F.draw_check(gg, F.part_icon_x('check'), cy)
       end
       F.draw_eye(gg, F.part_icon_x('eye'), cy, r.locked)
-      local prog = UI.dl_progress
-      if prog and prog.part_id and tostring(prog.part_id)
-          == tostring(r.part_id) then
-        F.draw_progress(gg, F.part_icon_x('download'), cy, prog.frac)
-      else
-        F.draw_download_small(gg, F.part_icon_x('download'), cy)
-      end
+      -- no ring on part rows: it belongs to a volume download
+      -- only (header icon); a part download shows the popup
+      F.draw_download_small(gg, F.part_icon_x('download'), cy)
     elseif r.kind == 'vol' and F.volume_downloaded(r) then
       F.draw_check(gg, W - SIDE - 20, cy)
     end
@@ -4238,12 +4493,14 @@ local function draw_icon(gg, name, cx, cy)
 end
 
 -- Top-right header action: follow star (series) or download
--- (volume/preview; the progress circle while its EPUB runs).
+-- (volume/preview; the progress circle while a VOLUME download
+-- runs -- a part-row download shows no ring).
 F.draw_header_action = function(gg)
   local action = F.header_action()
   if not action then return end
   local cx, cy = F.header_icon_cx(), F.header_icon_cy()
-  if action == 'download' and UI.dl_progress then
+  if action == 'download' and UI.dl_progress
+      and UI.dl_progress.ring then
     F.draw_progress(gg, cx, cy, UI.dl_progress.frac)
   else
     draw_icon(gg, action, cx, cy)
@@ -4582,6 +4839,10 @@ end
 -- Locked parts show why preview is unavailable; download still works.
 local function part_tap(r, vol, back, x)
   menu_part, menu_vol, menu_back = r, vol, back
+  if UI.volume_refreshing and screen == 'volume' then
+    status = 'Still loading parts...'
+    return
+  end
   if x >= F.part_icon_x('download') - 31 then
     if UI.loading == 'volume' then
       status = 'Still loading parts...'
@@ -4614,6 +4875,7 @@ F.sub_back = function()
     UI.preview_desc = {}
     screen = menu_back
   elseif from == 'volume' then
+    UI.volume_refreshing = nil
     F.strip_volume_desc(current_vol)
     screen = 'series'
   elseif from == 'series' then
@@ -4843,7 +5105,7 @@ local function tap(x, y)
     if action == 'download' then
       if screen == 'preview' then
         menu_get_epub()
-      elseif UI.loading == 'volume' then
+      elseif UI.loading == 'volume' or UI.volume_refreshing then
         status = 'Still loading parts...'
       elseif current_vol then
         if UI.loading == 'volume' then UI.loading = nil end
@@ -4933,6 +5195,10 @@ F.page_step_apply = function(delta)
   elseif screen == 'series' then
     series_page = math.max(1, math.min(
       page_count_items(series_rows, 'series_rows'), series_page + delta))
+    -- count the newly visible volumes (visible-page-first)
+    if series_id_current then
+      F.count_availability(UI.gen, series_id_current)
+    end
   elseif screen == 'volume' and current_vol then
     volume_page = math.max(1, math.min(
       page_count_items(current_vol.parts_rows or {}, 'parts'),
@@ -4949,6 +5215,21 @@ end
 page_step = function(delta)
   local page, count = page_info()
   if not page then return end
+  if screen == 'home' and home_mode == 'recent' then
+    if UI.loading == 'home' then return end
+    local cur = UI.recent_offset or F.recent_default_offset()
+    if delta < 0 and page <= 1 then
+      -- first page: roll to the previous day (explicit step,
+      -- never the fresh-open empty-day fallback)
+      UI.recent_land_last = true
+      load_recent(cur - 1)
+      return
+    end
+    if delta > 0 and count and page >= count then
+      if cur < 0 then load_recent(cur + 1) end  -- next day
+      return  -- today is the last day there is
+    end
+  end
   if delta < 0 and page <= 1 then
     if F.is_sub() then F.sub_back() end
     return
@@ -4971,7 +5252,11 @@ F.page_jump = function(dir)
     elseif screen == 'search' then search_page = target
     elseif screen == 'browse' then browse_page = target
     elseif screen == 'desc' then desc_page = target
-    elseif screen == 'series' then series_page = target
+    elseif screen == 'series' then
+      series_page = target
+      if series_id_current then
+        F.count_availability(UI.gen, series_id_current)
+      end
     elseif screen == 'volume' then volume_page = target
     elseif screen == 'preview' then preview_page = target end
   end, dir < 0 and 'jump_prev' or 'jump_next')
@@ -5005,14 +5290,13 @@ function on_input(c, ev)
     if type(ev) ~= 'table' then return end
     if ev.type == 'pointer' then
       local g = ev.gesture
-      -- e-reader paging: swipe left = next page, right = previous.
-      -- Vertical swipes deliberately do nothing.
-      if g == 'swipe_left' then
+      -- e-reader paging: swipe left = next page, right =
+      -- previous; swipe up/down are the same (up = next, like
+      -- scrolling the content up; down = previous).
+      if g == 'swipe_left' or g == 'swipe_up' then
         if ev.phase == 'up' then page_step(1) end
-      elseif g == 'swipe_right' then
+      elseif g == 'swipe_right' or g == 'swipe_down' then
         if ev.phase == 'up' then page_step(-1) end
-      elseif g == 'swipe_up' or g == 'swipe_down' then
-        -- no-op: pages turn left/right, not up/down
       elseif ev.phase == 'up' then
         tap(ev.x or 0, ev.y or 0)
       end

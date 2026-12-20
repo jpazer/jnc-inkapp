@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.4.5
+- Notification/error popup centered on screen
+- Preview sub-header: series line 1, volume line 2
+- Browse loading popup hides once first pages load; returns for unloaded jumps
+- Settings radio rows tighter
+- Fixed "could not ask: busy" collisions (background counting yields, requests retry)
+- Availability: visible page counted first, counts cached a few hours
+- Volume page always fresh-checks parts (purchases show up)
+- Recent: swipe/side buttons roll to prev/next day at page ends
+- Swipe up/down pages like left/right
+- Progress ring only for volume downloads, steps per file
+- Completion: full series name in body, header just "EPUB saved"
+
 ## v0.4.4
 - Fixed volume availability counts
 - Description header: whole title, smaller font

@@ -102,6 +102,10 @@ __TEST = { crc32=crc32, safe_filename=safe_filename, clean_part_xhtml=clean_part
   header_layout=F.header_layout,
   current_header_layout=F.current_header_layout,
   count_parts=F.count_parts, count_availability=F.count_availability,
+  avail_cache_apply=F.avail_cache_apply,
+  avail_cache_read=F.avail_cache_read,
+  avail_cache_flush=F.avail_cache_flush,
+  avail_cache_store=F.avail_cache_store,
   get_done=function() return done_msg end,
   get_screen=function() return screen end,
   set_state=function(t)
@@ -338,7 +342,8 @@ assert 'Test Series - Volume 1' in opf and 'Vol Author' in opf and 'cover-image'
 assert 'A book &amp; more' in opf  # desc fetched on download, HTML stripped
 assert 'part_3' not in opf
 st = T.get_done()
-assert st == ('Volume 1 saved to Downloads\nParts 1-2 of 3 · '
+assert st == ('Test Series\nVolume 1 saved to Downloads\n'
+              'Parts 1-2 of 3 · '
               '1 image omitted\nExit the app to open it from your '
               'Bookshelf.'), st
 
@@ -382,7 +387,7 @@ for n in z.namelist():
         body = z.read(n).decode()
         assert '<img' not in body and 'webp' not in body, (n, body)
 assert 'no cover' not in T.get_done(), T.get_done()  # succinct copy
-print("webp omission OK:", T.get_done().splitlines()[2])
+print("webp omission OK:", T.get_done().splitlines()[3])
 
 # --- single readable part: singular copy ("1 part", "part 1 of 18")
 agg1 = lua.eval("""{series={id='SER-2',title='Villainess',type='NOVEL'},
@@ -472,7 +477,7 @@ row_ys = [y for (x, y, t) in rec['texts'] if t.startswith('Part ')]
 assert status_ys and row_ys, rec['texts']
 assert len(row_ys) == 7, row_ys  # rows fill to 8px above pagination
 P = T.popup_layout()
-assert P is not None and P.y + P.h == 716 - 12, (P.y, P.h)
+assert P is not None and P.y == (800 - P.h) // 2, (P.y, P.h)  # centered
 # popup box: white fill + border, drawn over the last rows
 fills = [r for r, o in zip(rec['rects'], rec['rect_opts'])
          if o is not None and getattr(o, 'fill', None)
@@ -598,7 +603,8 @@ assert len(list(pages.values())) == 5 and page == 1 and capped is True
 gg, rec = mock_gg()
 G.on_draw(None, gg)
 texts = [t for (x, y, t) in rec['texts']]
-assert 'Part 1 preview' in texts and 'Test Series \u00b7 Volume 1' in texts, texts
+assert 'Part 1 preview' in texts and 'Test Series' in texts \
+    and 'Volume 1' in texts, texts  # series line 1, volume line 2
 assert not any('End of preview' in t for t in texts), texts
 # page turns: Next button, tap right half, swipe step; clamped at the end
 T.page_step(1)  # swipe / side button, no Next button
@@ -610,7 +616,7 @@ assert T.get_preview()[1] == 5  # clamped
 gg, rec = mock_gg()
 G.on_draw(None, gg)
 texts = [t for (x, y, t) in rec['texts']]
-assert 'Test Series \u00b7 Volume 1' in texts and '5/5' in texts, texts
+assert 'Test Series' in texts and 'Volume 1' in texts and '5/5' in texts, texts
 assert 'End of preview.' in ' '.join(texts), texts
 assert 'Download to' not in ' '.join(texts), texts
 # preview text fills the page but never runs under the end card
@@ -1126,8 +1132,8 @@ assert st.startswith('Recent failed: unexpected reply (HTTP 200)'), st
 assert '{' not in st, st
 print("recent clean error OK:", st)
 
-# --- v0.3.2: horizontal paging only (swipe left=next, right=prev,
-# vertical swipes are a no-op; side-button keys still page)
+# --- paging: swipe left/up=next, right/down=prev (v0.4.5:
+# vertical swipes page too); side-button keys still page
 def swipe(gesture):
     G.on_input(None, lua.table(type='pointer', gesture=gesture, phase='up',
                                x=240, y=400))
@@ -1144,16 +1150,19 @@ assert '3/5' in [t for (x, y, t) in rec['texts']]
 swipe('swipe_right')
 gg, rec = mock_gg(); G.on_draw(None, gg)
 assert '2/5' in [t for (x, y, t) in rec['texts']]
-swipe('swipe_up'); swipe('swipe_down')
+swipe('swipe_up')  # up = next, like swipe left
 gg, rec = mock_gg(); G.on_draw(None, gg)
-assert '2/5' in [t for (x, y, t) in rec['texts']]  # vertical: no-op
+assert '3/5' in [t for (x, y, t) in rec['texts']]
+swipe('swipe_down')  # down = prev, like swipe right
+gg, rec = mock_gg(); G.on_draw(None, gg)
+assert '2/5' in [t for (x, y, t) in rec['texts']]
 key('right'); key('down')  # side buttons
 gg, rec = mock_gg(); G.on_draw(None, gg)
 assert '4/5' in [t for (x, y, t) in rec['texts']]
 key('left'); key('up')
 gg, rec = mock_gg(); G.on_draw(None, gg)
 assert '2/5' in [t for (x, y, t) in rec['texts']]
-print("horizontal paging OK")
+print("paging swipes OK")
 
 # --- v0.3.5: header title gets full width (page count at the bottom),
 # margins give breathing room
@@ -1751,7 +1760,8 @@ T.tap(40, 40)
 assert T.get_screen() == 'volume', T.get_screen()
 print("completion Exit app / header back OK")
 
-# download progress circle replaces the tapped icon mid-download
+# part-row download: NO progress ring on the volume page
+# (v0.4.5: ring is for a volume download only)
 lua.execute("DEFER = true; FILES = {}")
 T.set_state(lua.table(screen='volume', status='', current_vol=rows[1],
                       volume_page=1))
@@ -1760,13 +1770,14 @@ assert T.UI.dl_progress is not None
 gg, rec = mock_gg(); G.on_draw(None, gg)
 dl_x = T.part_icon_x('download')
 y1, h1 = T.row_y(1); cy1 = y1 + h1 // 2
-assert any(sh[0] == 'circle' and sh[1] == dl_x and sh[2] == cy1
-           and sh[3] == 14 for sh in rec['shapes']), rec['shapes']
+assert not any(sh[0] == 'circle' and sh[3] == 14
+               for sh in rec['shapes']), rec['shapes']
+assert T.UI.dl_progress.ring is None
 flush_deferred()
 lua.execute("DEFER = false")
 assert T.get_screen() == 'done', (T.get_screen(), T.get_status())
 assert T.UI.dl_progress is None
-print("download progress circle OK")
+print("part download: no ring OK")
 
 # status auto-clear timer scheduled (ctx:after), busy not cleared
 lua.execute("""
@@ -1950,27 +1961,27 @@ assert T.get_screen() == 'done', (T.get_screen(), T.get_status())
 press('Back')
 assert T.get_screen() == 'volume'
 print("volume header download OK")
-# preview: download top-right with progress circle there,
-# pagination in the bottom row even for a 1-page preview
+# preview: download top-right (header is a line taller now:
+# series line 1, volume line 2), pagination in the bottom row
 T.set_state(lua.table(screen='preview', status='', menu_part=prow1,
                       menu_vol=rows[1], menu_back='volume',
                       preview_pages=lua.table_from([lua.table_from(['x'])]),
                       preview_page=1))
 gg, rec = mock_gg(); G.on_draw(None, gg)
 lines = [sh[1:5] for sh in rec['shapes'] if sh[0] == 'line']
-assert (436, 41, 436, 64) in lines, lines
+assert (436, 53, 436, 76) in lines, lines
 assert any(t == '1/1' and y >= 716 for (x, y, t) in rec['texts']), rec['texts']
 lua.execute("DEFER = true; FILES = {}")
-T.tap(436, 43)  # header download; progress circle replaces it
+T.tap(436, 43)  # header download from preview (a part download)
 assert T.get_screen() == 'volume' and T.UI.dl_progress is not None
 gg, rec = mock_gg(); G.on_draw(None, gg)
-assert any(sh[0] == 'circle' and sh[1] == 436 and sh[2] == 57
-           and sh[3] == 14 for sh in rec['shapes']), rec['shapes']
+assert not any(sh[0] == 'circle' and sh[1] == 436 and sh[3] == 14
+               for sh in rec['shapes']), rec['shapes']  # no ring
 flush_deferred(); lua.execute("DEFER = false")
 assert T.get_screen() == 'done'
 press('Back')
 assert T.get_screen() == 'preview'  # true back to the preview
-print("preview header download + progress circle OK")
+print("preview header download, no ring OK")
 # description: back bottom-left, pagination bottom, no info icon
 T.set_state(lua.table(screen='desc', status='', desc_back='series',
                       desc_pages=lua.table_from(
@@ -2866,15 +2877,15 @@ T.set_state(lua.table(screen='settings', status='', token='<redacted>'))
 L = T.settings_layout()
 footer = list(L.footer.values())
 assert [l.text for l in footer] == [
-    'Version 0.4.4', 'Developed by jpazer',
+    'Version 0.4.5', 'Developed by jpazer',
     'Built in conjunction with Muse (Meta AI)'], \
     [l.text for l in footer]
-assert T.C.VERSION == '0.4.4'
+assert T.C.VERSION == '0.4.5'
 assert footer[0].y > L.logout.y + L.logout.h
 assert footer[-1].y + 22 <= 716  # above nav
 gg, rec = mock_gg(); G.on_draw(None, gg)
 texts = [t for (x, y, t) in rec['texts']]
-for t in ('Version 0.4.4', 'Developed by jpazer',
+for t in ('Version 0.4.5', 'Developed by jpazer',
           'Built in conjunction with Muse (Meta AI)'):
     assert t in texts, texts
 assert not any('pair-programming' in t for t in texts)
@@ -2940,7 +2951,7 @@ assert T.C.STATUS_MS == 20000
 T.set_state(lua.table(screen='home', status='Browse failed: boom'))
 P = T.popup_layout()
 assert P is not None and P.x == 24 and P.w == 432
-assert P.y + P.h == 674 - 12  # above pagination strip
+assert P.y == (800 - P.h) // 2  # screen-centered (v0.4.5)
 gg, rec = mock_gg(); G.on_draw(None, gg)
 assert (P.x, P.y, P.w, P.h) in rec['rects']
 fills = [r for r, o in zip(rec['rects'], rec['rect_opts'])
@@ -2971,8 +2982,8 @@ print("folder choice set OK")
 # ================= v0.4.4 =================
 lua.execute("ctx.after = nil; DEFER = false; REFUSE_WRITES = {}")
 T.UI.title_expanded = None; T.UI.title_expanded_key = None
-assert T.C.VERSION == '0.4.4'
-assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.4'
+assert T.C.VERSION == '0.4.5'
+assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.5'
 
 # --- 1. availability bug: series reply has volumes+totalParts but
 # NO parts (aggregate failed -> /volumes fallback). Counts are
@@ -3066,7 +3077,7 @@ T.set_state(lua.table(screen='preview', status='', menu_part=ppart,
                       preview_page=1))
 htitle, hsub = T.current_header()
 assert htitle == 'Part 2 preview', htitle
-assert hsub == 'A Very Long Series Name Indeed \u00b7 Part 3 Volume 7', hsub
+assert hsub == 'A Very Long Series Name Indeed\nPart 3 Volume 7', hsub
 gg, rec = mock_gg(); G.on_draw(None, gg)
 head = ' '.join(t for (x, y, t) in rec['texts'] if y < T.header_bottom())
 assert 'Part 2 preview' in head and 'Part 3 Volume 7' in head, head
@@ -3182,7 +3193,7 @@ assert 'folder=Public' in (G.STORAGE['config.txt'] or '')
 T.set_state(lua.table(folder='Downloads', status=''))
 footer = list(T.settings_layout().footer.values())
 assert [l.text for l in footer] == [
-    'Version 0.4.4', 'Developed by jpazer',
+    'Version 0.4.5', 'Developed by jpazer',
     'Built in conjunction with Muse (Meta AI)']
 print("settings radios/bookshelf/centered logout OK")
 
@@ -3233,5 +3244,367 @@ print("browse progressive chunks + totals OK")
 # --- 9. no rail-drag code remains at all
 assert 'rail_drag' not in src and "phase == 'move'" not in src
 print("no rail drag code OK")
+
+
+# ================= v0.4.5 =================
+lua.execute("ctx.after = nil; DEFER = false; REFUSE_WRITES = {}")
+T.UI.title_expanded = None; T.UI.title_expanded_key = None
+assert T.C.VERSION == '0.4.5'
+assert json.load(open('/home/hatch/workspace/jnovel-inkapp/app/manifest.json'))['version'] == '0.4.5'
+
+# --- 1. popup centered on screen (busy + error), x still closes
+T.set_state(lua.table(screen='home', status='', home_mode='follows',
+                      home_items=lua.table(), home_page=1,
+                      busy='Loading followed series...'))
+P = T.popup_layout()
+assert P is not None and P.y == (800 - P.h) // 2, (P.y, P.h)
+assert P.x == (480 - P.w) // 2
+T.set_state(lua.table(busy=False, status='Something failed.'))
+P = T.popup_layout()
+assert P is not None and P.y == (800 - P.h) // 2 and P.close is not None
+assert P.close.y == P.y
+T.tap(P.close.x + 26, P.close.y + 28)
+assert T.get_status() is None
+print("popup screen-centered OK")
+
+# --- 2. preview sub-header: series line 1, volume line 2,
+# each truncated to fit one line
+long_series = 'An Extremely Long Series Name That Will Not Fit'
+T.set_series(long_series, 'SER-PV', None)
+pvol2 = lua.table(kind='vol', title=long_series +
+                  ': Part 12 Volume 34 With Extra Words',
+                  volume_id='VOL-PV', total_parts=8,
+                  parts_rows=lua.table())
+ppart2 = lua.table(kind='part', title='Volume 34 Part 2', num=2,
+                   part_id='PRT-PV2')
+T.set_state(lua.table(screen='preview', status='', menu_part=ppart2,
+                      menu_vol=pvol2, menu_back='volume',
+                      preview_pages=lua.table_from(
+                          [lua.table_from(['hello'])]),
+                      preview_page=1))
+htitle, hsub = T.current_header()
+assert hsub.count('\n') == 1, hsub
+HL = T.current_header_layout(htitle, hsub)
+sub_lines = list(HL.sub_lines.values())
+assert len(sub_lines) == 2, sub_lines
+assert sub_lines[0].startswith('An Extremely Long Series'), sub_lines
+assert sub_lines[1].startswith('Part 12 Volume 34'), sub_lines
+assert all(len(l) * 9 <= HL.width for l in sub_lines), sub_lines
+print("preview sub-header two truncated lines OK:", sub_lines)
+
+# --- 4. Settings radio rows tighter, still fat targets
+T.set_state(lua.table(screen='settings', status='', token='tok',
+                      folder='Downloads'))
+btns = list(T.settings_layout().folder_buttons.values())
+steps = [btns[i + 1].y - btns[i].y for i in range(len(btns) - 1)]
+assert steps == [52, 52], steps  # was 66
+assert all(b.h == 48 for b in btns)
+print("radio rows tighter OK:", steps)
+
+# --- 5. busy collisions: foreground retry, background yield,
+# no user-facing "busy"
+lua.execute("""
+ORIG_NET_REQUEST = ctx.net.request
+BUSY_LEFT = 0
+BUSY_VIA_CB = false
+ctx.net.request = function(self, opts, cb)
+  if BUSY_LEFT > 0 then
+    BUSY_LEFT = BUSY_LEFT - 1
+    if BUSY_VIA_CB then cb(ctx, {error = 'busy'}); return {} end
+    return nil, 'busy'
+  end
+  return ORIG_NET_REQUEST(self, opts, cb)
+end
+AFTER5 = {}
+ctx.after = function(self, ms, cb)
+  AFTER5[#AFTER5 + 1] = {ms = ms, cb = cb}
+end
+""")
+def run_timers():
+    lua.execute("while #AFTER5 > 0 do "
+                "local t = table.remove(AFTER5, 1); t.cb() end")
+R[ev_day_url('2025-12-19')] = resp(ev_json([
+    {'details': 'Prepub Publishing', 'launch': '2025-12-19T15:00:00Z',
+     'name': 'Beta: Volume 3 Part 5',
+     'serie': {'id': 'SER-B', 'title': 'Beta', 'type': 'NOVEL'}}]))
+T.set_state(lua.table(followed_state='known', followed_keys=lua.table(),
+                      screen='home', status=''))
+lua.execute("BUSY_LEFT = 2; BUSY_VIA_CB = false")
+T.load_recent(-1)
+assert T.get_loading() == 'home' and not T.get_status()  # retrying
+run_timers()
+assert [i.title for i in T.get_home()[0].values()] == ['Beta']
+assert not T.get_status(), T.get_status()
+lua.execute("BUSY_LEFT = 1; BUSY_VIA_CB = true")
+T.load_recent(-1)
+run_timers()
+assert [i.title for i in T.get_home()[0].values()] == ['Beta']
+assert not T.get_status(), T.get_status()
+# retries exhausted: plain words, never "busy"
+lua.execute("BUSY_LEFT = 999; BUSY_VIA_CB = false")
+T.load_recent(-1)
+run_timers()
+st = T.get_status() or ''
+assert 'occupied' in st and 'busy' not in st.lower(), st
+assert T.get_loading() is None
+lua.execute("BUSY_LEFT = 0")
+print("busy retry (refusal + callback + exhausted) OK:", st)
+
+# background counting yields to navigation, resumes on return
+lua.execute("DEFER = true; DEFERRED = {}")
+cnt_row = lua.table(kind='vol', title='Yield Series Volume 1',
+                    sub='8 parts', volume_id='VOL-YLD',
+                    total_parts=8, parts_rows=lua.table())
+T.set_series('Yield Series', 'SER-YLD', None)
+T.set_state(lua.table(screen='series', status='',
+                      series_rows=lua.table_from([cnt_row]),
+                      series_page=1, series_desc='d'))
+R['https://labs.j-novel.club/app/v2/volumes/VOL-YLD/parts?limit=100&format=json'] = \
+    resp(json.dumps({'parts': [
+        {'id': 'YLD-P1', 'title': 'y Part 1', 'preview': True,
+         'launch': '2025-11-01T00:00:00Z'}]}))
+T.count_availability(T.get_gen(), 'SER-YLD')
+assert lua.eval('#DEFERRED') == 1  # count request in flight
+T.load_recent(-1)  # user navigates: counting must yield
+flush_deferred()
+assert [i.title for i in T.get_home()[0].values()] == ['Beta']
+assert not T.get_status(), T.get_status()  # no busy error
+assert cnt_row.avail_count is None and cnt_row.count_tried is None
+lua.execute("DEFER = false")
+T.set_state(lua.table(screen='series', status='',
+                      series_rows=lua.table_from([cnt_row]),
+                      series_page=1))
+T.count_availability(T.get_gen(), 'SER-YLD')  # resume on return
+assert cnt_row.avail_count == 1 and '1 available' in cnt_row.sub
+print("background counting yields + resumes OK")
+lua.execute("ctx.net.request = ORIG_NET_REQUEST; ctx.after = nil")
+
+# --- 6. availability: visible page first, file cache + TTL,
+# volume page always fresh-checks
+def parts_json(n_avail, n_total, prefix):
+    return json.dumps({'parts': [
+        {'id': '%s-P%d' % (prefix, i), 'title': 'x Part %d' % i,
+         'preview': i <= n_avail,
+         'launch': '2025-11-01T00:00:00Z' if i <= n_avail
+                   else '2999-01-01T00:00:00Z'}
+        for i in range(1, n_total + 1)]})
+many_vols = [{'id': 'VOL-M%02d' % i,
+              'title': 'Many Series Volume %d' % i, 'totalParts': 8,
+              'publishing': '2026-06-20T00:00:00Z'}
+             for i in range(1, 21)]
+R['https://labs.j-novel.club/app/v2/series/SER-MANY/aggregate?format=json'] = \
+    resp(json.dumps({'series': {'id': 'SER-MANY',
+                                'title': 'Many Series',
+                                'type': 'NOVEL'},
+                     'volumes': [{'volume': v} for v in many_vols]}))
+R['https://labs.j-novel.club/app/v2/series/SER-MANY?format=json'] = \
+    resp(json.dumps({'series': {'id': 'SER-MANY',
+                                'description': 'Many books.'}}))
+for i in range(1, 21):
+    R['https://labs.j-novel.club/app/v2/volumes/VOL-M%02d/parts?limit=100&format=json' % i] = \
+        resp(parts_json(1, 8, 'M%02d' % i))
+lua.execute("STORAGE['avail-cache.txt'] = nil; REQUESTS = {}")
+T.open_series('SER-MANY', 'Many Series', 'home', False)
+mrows = list(T.get_series()[0].values())
+visible_n = len(list(T.page_rows(T.get_series()[0], 1,
+                                 'series_rows').values()))
+counted = [r for r in mrows if r.avail_count is not None]
+assert 0 < visible_n < 20, visible_n
+assert len(counted) == visible_n, (len(counted), visible_n)
+assert all(r.sub == '8 parts' for r in mrows[visible_n:])
+part_reqs = [u for u in G.REQUESTS.values() if '/parts?' in u]
+assert len(part_reqs) == visible_n, part_reqs
+cache_txt = G.STORAGE['avail-cache.txt'] or ''
+assert 'VOL-M01\t1\t0\t8\t8\t' in cache_txt, cache_txt[:200]
+print("visible-page-first counting OK:", visible_n, "of 20")
+# paging counts the next page's volumes
+T.page_step(1)
+mrows = list(T.get_series()[0].values())
+counted2 = [r for r in mrows if r.avail_count is not None]
+assert len(counted2) > visible_n, (len(counted2), visible_n)
+print("paging counts next page OK:", len(counted2))
+# reopen: page 1 counts come from the file cache, no refetch
+lua.execute("REQUESTS = {}")
+T.open_series('SER-MANY', 'Many Series', 'home', False)
+mrows = list(T.get_series()[0].values())
+assert all(r.avail_count == 1 for r in mrows[:visible_n])
+part_reqs = [u for u in G.REQUESTS.values() if '/parts?' in u]
+assert part_reqs == [], part_reqs
+print("cache applied on reopen, no refetch OK")
+# TTL: stale entry ignored, fresh entry applied
+now_epoch = 1766188800
+ttl = T.C.AVAIL_TTL
+for epoch, expect in ((now_epoch - ttl - 60, None),
+                      (now_epoch - 60, 3)):
+    lua.execute("STORAGE['avail-cache.txt'] = %r" %
+                ('VOL-TTL\t3\t5\t8\t8\t%d\n' % epoch))
+    trows = T.build_series_rows(_to_lua({'volumes': [
+        {'id': 'VOL-TTL', 'title': 'TTL Series Volume 1',
+         'totalParts': 8}]}), 'SER-TTL')
+    T.avail_cache_apply(trows)
+    assert trows[1].avail_count == expect, (epoch, trows[1].avail_count)
+# cache file bounded: 700 in-memory entries flush to <=600 lines
+lua.execute("""
+__TEST.UI.avail_cache = {}
+for i = 1, 700 do
+  __TEST.UI.avail_cache['VOL-CAP' .. i] =
+    {avail=1, expired=0, counted=8, total=8, epoch=1766188800 - i}
+end
+""")
+T.avail_cache_flush()
+lines = [l for l in (G.STORAGE['avail-cache.txt'] or '').splitlines() if l]
+assert 0 < len(lines) <= 600, len(lines)
+lua.execute("__TEST.UI.avail_cache = {}")
+print("cache TTL + bounded file OK:", len(lines), "lines")
+# volume page fresh-check: a purchased part becomes readable
+buy_row = lua.table(kind='vol', title='Buy Series Volume 1',
+                    sub='1 part · all expired', volume_id='VOL-BUY',
+                    total_parts=1, loaded=True, avail_count=0,
+                    expired_count=1, counted_parts=1,
+                    parts_rows=lua.table_from([lua.table(
+                        kind='part', title='Buy Part 1', num=1,
+                        part_id='BUY-P1', locked=True,
+                        note='expired 2025-12-01')]))
+T.set_series('Buy Series', 'SER-BUY', None)
+T.set_state(lua.table(screen='series', status='',
+                      series_rows=lua.table_from([buy_row]),
+                      series_page=1))
+R['https://labs.j-novel.club/app/v2/volumes/VOL-BUY/parts?limit=100&format=json'] = \
+    resp(parts_json(1, 1, 'BUY'))
+R['https://labs.j-novel.club/app/v2/volumes/VOL-BUY?format=json'] = \
+    resp(json.dumps({'volume': {'id': 'VOL-BUY'}}))
+T.open_volume(buy_row)
+assert T.get_screen() == 'volume'
+prows = list(buy_row.parts_rows.values())
+assert len(prows) == 1 and not prows[0].locked  # purchase seen
+assert buy_row.avail_count == 1
+assert 'VOL-BUY\t1\t' in (G.STORAGE['avail-cache.txt'] or '')
+# failed refresh keeps the rows already shown, quietly
+R['https://labs.j-novel.club/app/v2/volumes/VOL-BUY/parts?limit=100&format=json'] = \
+    resp('boom', status=500)
+T.set_state(lua.table(screen='series', status=''))
+T.open_volume(buy_row)
+assert len(list(buy_row.parts_rows.values())) == 1
+assert not T.get_status(), T.get_status()
+print("volume fresh-check (purchase + failed refresh) OK")
+
+# --- 7. Recent: swipe/side buttons roll days at first/last page
+def evs(day, n, prefix):
+    return resp(ev_json([
+        {'details': 'Prepub Publishing',
+         'launch': day + 'T15:00:00Z',
+         'name': '%s: Volume 1 Part %d' % (prefix, i),
+         'serie': {'id': 'SER-%s%d' % (prefix, i),
+                   'title': '%s %02d' % (prefix, i),
+                   'type': 'NOVEL'}}
+        for i in range(1, n + 1)]))
+R[ev_day_url('2025-12-19')] = evs('2025-12-19', 30, 'Fri')
+R[ev_day_url('2025-12-18')] = evs('2025-12-18', 30, 'Thu')
+R[ev_day_url('2025-12-20')] = evs('2025-12-20', 2, 'Sat')
+T.set_state(lua.table(followed_state='known', followed_keys=lua.table(),
+                      screen='home', status=''))
+T.load_recent(-1)
+assert T.get_recent_offset() == -1 and T.get_home()[0] is not None
+pages_fri = T.page_layout().count
+assert pages_fri > 1
+T.page_step(-1)  # first page -> previous day, lands on its last page
+assert T.get_recent_offset() == -2, T.get_recent_offset()
+assert T.page_layout().page == T.page_layout().count > 1
+T.page_step(1)  # last page -> next day, first page
+assert T.get_recent_offset() == -1 and T.page_layout().page == 1
+T.page_jump(1)
+assert T.page_layout().page == pages_fri
+swipe('swipe_left')  # last page swipe -> today (1 page, no strip)
+assert T.get_recent_offset() == 0
+assert len(list(T.get_home()[0].values())) == 2
+T.page_step(1)  # today is the end: no rollover past it
+assert T.get_recent_offset() == 0
+swipe('swipe_down')  # down = prev: first page -> yesterday last page
+assert T.get_recent_offset() == -1
+assert T.page_layout().page == pages_fri
+key('right')  # side button: last page -> today
+assert T.get_recent_offset() == 0
+print("recent day rollover OK")
+
+# --- 3. Browse loading popup: hides once first pages are in,
+# returns for a not-yet-loaded page, hides when it lands
+lua.execute("DEFER = true; DEFERRED = {}")
+aitems = lua.table_from([
+    lua.table(id='A-%03d' % i, title='A title %03d' % i, sub='')
+    for i in range(50)])
+T.set_state(lua.table(screen='browse', status='', browse_items=aitems,
+                      browse_page=1, browse_skip=50, browse_done=False,
+                      browse_seen=lua.table(), followed_state='known',
+                      busy='Loading series...'))
+assert T.page_layout().count >= 3
+assert T.popup_layout() is None  # first pages in: quiet
+T.UI.browse_letter = 'Z'  # jump target not loaded yet
+assert T.popup_layout() is not None
+T.UI.browse_letter = None
+assert T.popup_layout() is None
+# page past the loaded end: popup returns, turn lands on arrival
+T.set_state(lua.table(browse_page=T.page_layout().count))
+R[base % 50] = browse_chunk('B', 50, False)
+R[base % 100] = browse_chunk('C', 10, True)
+page_before = T.get_browse()[1]
+T.browse_next()
+assert T.UI.browse_wait is True
+assert T.popup_layout() is not None
+flush_one()  # chunk lands: turn applies, popup hides again
+assert T.UI.browse_wait is None
+assert T.get_browse()[1] == page_before + 1
+flush_deferred()
+lua.execute("DEFER = false")
+T.set_state(lua.table(busy=False, status=''))
+print("browse loading popup hide/return OK")
+
+# --- 8+9+10. ring: volume download only, steps per file;
+# completion series name in body, header just "EPUB saved"
+ring_part = ('<html><body><h1>Part 1</h1><p>Text.</p>'
+             '<img src="https://cdn.j-novel.club/pub/img/800/webp/r/a.jpg">'
+             '<img src="https://cdn.j-novel.club/pub/img/800/webp/r/b.jpg">'
+             '</body></html>')
+R['https://labs.j-novel.club/embed/v2/PRT-R1/data.xhtml'] = resp(ring_part)
+set_binary_resp('https://cdn.j-novel.club/pub/img/800/jpg/r/a.jpg', JPEG_LUA)
+set_binary_resp('https://cdn.j-novel.club/pub/img/800/jpg/r/b.jpg', JPEG_LUA)
+set_binary_resp('https://cdn.j-novel.club/pub/img/800/jpg/r/cover.jpg', JPEG_LUA)
+agg_ring = lua.eval("""{series={id='SER-R',title='Ring Series',type='NOVEL'},
+ volumes={{volume={id='VOL-R',title='Ring Series Volume 1',totalParts=1,
+   publishing='2026-06-20T00:00:00Z',
+   cover={coverUrl='https://cdn.j-novel.club/pub/img/800/webp/r/cover.jpg'}},
+  parts={{id='PRT-R1',title='Ring Series: Volume 1 Part 1',
+          launch='2025-11-01T00:00:00Z',preview=true}}}}}""")
+T.set_series('Ring Series', 'SER-R', agg_ring.series)
+ring_row = T.build_series_rows(agg_ring, 'SER-R')[1]
+R['https://labs.j-novel.club/app/v2/volumes/VOL-R?format=json'] = \
+    resp(json.dumps({'volume': {'id': 'VOL-R'}}))
+lua.execute("DEFER = true; DEFERRED = {}; FILES = {}")
+T.set_state(lua.table(screen='volume', status='', current_vol=ring_row,
+                      volume_page=1))
+T.start_epub(ring_row)  # volume download: ring on
+assert T.UI.dl_progress is not None and T.UI.dl_progress.ring is True
+fracs = []
+while lua.eval('#DEFERRED'):
+    flush_one()
+    if T.UI.dl_progress is not None:
+        fracs.append(T.UI.dl_progress.frac)
+lua.execute("DEFER = false")
+assert T.get_screen() == 'done', (T.get_screen(), T.get_status())
+# per-file steps: cover, part text, 2 illustrations -> several
+# distinct intermediate fractions for a single available part
+mid = sorted(set(f for f in fracs if 0 < f < 1))
+assert len(mid) >= 2, fracs
+assert fracs == sorted(fracs), fracs
+print("ring per-file steps OK:", fracs)
+# completion: full series name in body, header has no series name
+assert T.current_header() == ('EPUB saved', ''), T.current_header()
+done = T.get_done()
+assert done.startswith('Ring Series\nVolume 1 saved to '), done
+gg, rec = mock_gg(); G.on_draw(None, gg)
+head_texts = [t for (x, y, t) in rec['texts'] if y < T.header_bottom()]
+body_texts = [t for (x, y, t) in rec['texts'] if y >= T.header_bottom()]
+assert 'EPUB saved' in head_texts and 'Ring Series' not in head_texts
+assert 'Ring Series' in body_texts, body_texts
+print("completion series in body OK:", done.splitlines()[:2])
 
 print("ALL TESTS PASSED")
