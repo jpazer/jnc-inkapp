@@ -1,11 +1,11 @@
 {
   "app_id": "jnovel",
   "display_name": "J-Novel Club",
-  "version": "0.5.0",
-  "author": "jpazer",
-  "description": "Download J-Novel Club light-novel prepub volumes as EPUBs to a folder you choose (Downloads/Documents/Public) with your own subscription, to read in the regular reader; preview a part's first pages in the app. Followed series, recent releases, browse, search, follow/unfollow. Unofficial.",
+  "version": "0.6.4.3",
+  "author": "Alluneve, jpazer",
+  "description": "Your J-Novel Club library on Xteink. Discover light novels, follow series, read prepubs and download owned EPUBs. Unofficial, lightweight and offline-friendly.",
   "entry": "index.lua",
-  "api": "2.33",
+  "api": "2.41",
   "permissions": [
     "net",
     "folders"

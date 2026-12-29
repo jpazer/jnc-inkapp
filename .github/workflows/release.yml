@@ -1,0 +1,61 @@
+name: Release InkApp
+
+on:
+  push:
+    tags:
+      - '**'
+
+    paths-ignore:
+      - ".github/**"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Package and publish InkApp
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Checkout packaging dependencies
+        uses: actions/checkout@v4
+        with:
+          repository: kycube/x4pro-emu
+          ref: main
+          path: .build/x4pro-emu
+          sparse-checkout: |
+            tools/xtapp.py
+            tools/mksd.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python dependencies
+        run: python -m pip install cryptography pillow
+
+      - name: Prepare packaging dependencies
+        run: |
+          mkdir -p tools/vendor
+          cp .build/x4pro-emu/tools/{xtapp,mksd}.py tools/vendor/
+
+      - name: Package InkApp
+        run: |
+          python tools/xtpack.py app \
+            -o dist/jnovel-${GITHUB_REF_NAME}.xtapp
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            "dist/jnovel-${GITHUB_REF_NAME}.xtapp" \
+            --verify-tag \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes
